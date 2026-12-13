@@ -12,7 +12,7 @@ Live dashboard: [Medicare Enrollment Dashboard](https://medicare-analytics.strea
 
 Live documentation: [dbt docs](https://rdanielsstat.github.io/medicare-analytics/)
 
-Pipeline last run: November 15, 2026 (data through July 2026)
+Pipeline last run: December 13, 2026 (data through August 2026)
 
 ## Overview
 
@@ -175,11 +175,11 @@ Five-step Airflow DAG (`medicare_enrollment_pipeline_postgres`):
 Eight-step Airflow DAG (`medicare_enrollment_pipeline_redshift`):
 
 1. `download_from_api` — fetches from the CMS API, saves parquet on the EC2 instance
-2. `validate_raw_data` — validates raw data integrity
-3. `upload_to_s3` — uploads the parquet to the ephemeral **staging** bucket
-4. `load_s3_to_redshift` — `CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `COPY FROM S3`
+2. `validate_raw_data` — fails the run if the row count is too low, the parquet's columns are not exactly `EXPECTED_COLUMNS` in order (Redshift `COPY` maps parquet columns by position), or the latest national month in the data is not the run's `release_month`
+3. `upload_to_s3` — uploads the parquet to the ephemeral **staging** bucket (re-uploads if the file changed)
+4. `load_s3_to_redshift` — `CREATE TABLE IF NOT EXISTS` (DDL generated from `EXPECTED_COLUMNS`) + `TRUNCATE` + `COPY FROM S3`
 5. `run_dbt_transforms` — `dbt run` against the Redshift `prod` target; the dbt `on-run-start` hook applies all required grants before models build
-6. `run_dbt_tests` — `dbt test` against Redshift (the 16 data tests)
+6. `run_dbt_tests` — `dbt test` against Redshift (21 data tests, including 0–100 range checks on penetration rates and a guard that they keep their decimals)
 7. `validate_mart` — queries `dbt_medicare.mart_enrollment_national` via the Redshift Data API (reads as the EC2 IAM role)
 8. `export_dashboard` — triggers `medicare_dashboard_export` and waits for it to finish
 
@@ -231,11 +231,13 @@ Because the hook is idempotent and rebuild-safe, tearing down and recreating the
 
 ### Testing
 
-16 data tests defined across staging and mart layers using `dbt-utils`:
+21 data tests defined across staging and mart layers using `dbt-utils`:
 - `not_null` on key columns in staging and both mart tables
 - `accepted_values` on `bene_geo_lvl` in staging
 - `unique` on `report_date` in `mart_enrollment_national`
 - `unique_combination_of_columns` on `(year, month)` and `(year, state)` to enforce mart grain
+- `accepted_range` 0–100 on `ma_penetration_rate` and `ffs_penetration_rate` in both marts
+- `tests/assert_penetration_rates_keep_decimals.sql`: fails if every national rate is a whole number (guards against Redshift's `::numeric` = `NUMERIC(18,0)` rounding; rates are computed by the `pct()` macro as `NUMERIC(5,1)`)
 
 Tests run automatically in CI against PostgreSQL, and against Redshift as the `run_dbt_tests` task of every monthly run.
 
@@ -301,7 +303,7 @@ GitHub Actions runs on every push and pull request:
 - Creates a `profiles.yml` pointing to the CI PostgreSQL instance
 - Runs `dbt compile` to validate all model SQL
 - Runs `dbt run` to build the models against the CI PostgreSQL instance
-- Runs `dbt test` — 16 data tests across staging and mart layers
+- Runs `dbt test` — 21 data tests across staging and mart layers
 
 CI runs entirely against the `dev` (Postgres) target. The `on-run-start` grants hook is guarded to `target.type == 'redshift'`, so it is skipped in CI — the Redshift-only grant SQL never executes against Postgres.
 
@@ -448,6 +450,7 @@ While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -
 
 ### Troubleshooting
 
+- **Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-<command>[-<month>].log`** (gitignored) and prints the path at the end. The screen shows a condensed view (tofu progress lines, not the full plan); the log file has everything. Start there.
 - **Bootstrap did not finish**: `make aws-wait` prints the instance's console output. The full log is `/var/log/medicare-bootstrap.log` on the instance (`ssh -i <your key> ec2-user@<ec2_public_ip>`).
 - **A task failed**: `make aws-run` prints the failed task's log; the UI has the rest. Fix, commit, push, then `make aws-down` and start again — the environment is never patched in place.
 - **Forgot to tear down / laptop closed mid-run**: `make aws-down`. As a backstop the EC2 instance terminates itself after `max_instance_hours` (default 8).
@@ -477,6 +480,8 @@ Exploratory notebooks are in `notebooks/`:
 - `03_app_testing.ipynb` — prototyping dashboard queries
 
 ## Logging
+
+Monthly AWS runs: see `logs/aws-runs/` (one file per `make aws-*` command, full tofu and pipeline output).
 
 Locally, Airflow task logs are written to `logs/` (gitignored, bind-mounted by `docker-compose.local.yml`); on EC2 they live in the `airflow_logs` Docker volume and are readable in the Airflow UI or via `make aws-run` on failure. Each task run produces a structured log file at:
 ```

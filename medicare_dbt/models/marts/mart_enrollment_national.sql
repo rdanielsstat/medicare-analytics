@@ -30,8 +30,8 @@ national as (
         disabled_beneficiaries,
         male_beneficiaries,
         female_beneficiaries,
-        ROUND((medicare_advantage_benes / NULLIF(total_beneficiaries, 0) * 100)::numeric, 1) AS ma_penetration_rate,
-        ROUND((original_medicare_benes / NULLIF(total_beneficiaries, 0) * 100)::numeric, 1)  AS ffs_penetration_rate,
+        {{ pct('medicare_advantage_benes', 'total_beneficiaries') }} as ma_penetration_rate,
+        {{ pct('original_medicare_benes', 'total_beneficiaries') }} as ffs_penetration_rate,
         year,
         month
       from staging

@@ -13,6 +13,10 @@ Subcommands (each also has a make target, see the Makefile):
     verify     confirm nothing but the dashboard bucket and its 2 CSVs exists
     all        preflight, up, wait, run, and ALWAYS down (even on error/Ctrl-C)
 
+Every invocation writes its full output (including all tofu output) to
+logs/aws-runs/<timestamp>-<command>[-<month>].log and prints the path at the
+end. The screen shows a condensed view; the log file has everything.
+
 The dashboard bucket (infra/persistent) is the only AWS resource that survives
 a run, and it may contain only the two export CSVs. The local folder
 data/raw/enrollment is the master copy of the raw data: this script only ever
@@ -50,6 +54,8 @@ EXPORT_KEYS = {
     "exports/mart_enrollment_by_state/enrollment_by_state.csv",
 }
 PIPELINE_DAG = "medicare_enrollment_pipeline_redshift"
+EXPORT_DAG = "medicare_dashboard_export"
+LOG_DIR = ROOT / "logs" / "aws-runs"
 CMS_API_URL = "https://data.cms.gov/data-api/v1/dataset/d7fabe1e-d19b-4333-9eff-e80e0643f2fd/data"
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
@@ -61,8 +67,48 @@ RUNTIME_PATHS = ["dags", "src", "medicare_dbt", "dbt_profiles", "Dockerfile.airf
 
 
 # ---------------------------------------------------------------------------
-# helpers
+# logging: everything to a file, a condensed view to the screen
 # ---------------------------------------------------------------------------
+LOG_FILE = None  # open file handle once start_log() has run
+
+
+class _Tee:
+    """sys.stdout/sys.stderr replacement that writes to the screen and the log file."""
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, text: str) -> int:
+        self.stream.write(text)
+        self.stream.flush()
+        if LOG_FILE:
+            LOG_FILE.write(text)
+            LOG_FILE.flush()
+        return len(text)
+
+    def flush(self) -> None:
+        self.stream.flush()
+
+    def isatty(self) -> bool:
+        return False
+
+
+def start_log(command: str, month: str | None) -> Path:
+    global LOG_FILE
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    path = LOG_DIR / f"{datetime.now():%Y%m%d-%H%M%S}-{command}{'-' + month if month else ''}.log"
+    LOG_FILE = open(path, "a", encoding="utf-8")
+    sys.stdout = _Tee(sys.__stdout__)
+    sys.stderr = _Tee(sys.__stderr__)
+    return path
+
+
+def log_file_only(text: str) -> None:
+    if LOG_FILE:
+        LOG_FILE.write(text)
+        LOG_FILE.flush()
+
+
 def log(msg: str) -> None:
     print(f"[{datetime.now():%H:%M:%S}] {msg}", flush=True)
 
@@ -71,8 +117,35 @@ def sh(cmd: list[str], cwd: Path = ROOT, check: bool = True, capture: bool = Tru
     return subprocess.run(cmd, cwd=cwd, check=check, text=True, capture_output=capture)
 
 
+# tofu lines worth showing on screen; everything else (the long plan diff)
+# goes to the log file only
+_TOFU_SCREEN = re.compile(
+    r"(Creating\.\.\.|Creation complete|Destroying\.\.\.|Destruction complete|Modifying\.\.\.|"
+    r"Modifications complete|Still (creating|destroying)|^Plan:|Apply complete|Destroy complete|"
+    r"Error|Warning|^[│╷╵]|No changes)"
+)
+
+
 def tofu(*args: str, cwd: Path = INFRA, capture: bool = True, check: bool = True) -> subprocess.CompletedProcess:
-    return sh(["tofu", f"-chdir={cwd}", *args], capture=capture, check=check)
+    cmd = ["tofu", f"-chdir={cwd}", *args]
+    if capture:
+        return sh(cmd, check=check)
+    # Stream: full output to the log file, the important lines to the screen
+    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    try:
+        for line in proc.stdout:
+            log_file_only(line)
+            if _TOFU_SCREEN.search(line):
+                sys.__stdout__.write(line)
+                sys.__stdout__.flush()
+        rc = proc.wait()
+    except BaseException:
+        proc.wait()  # on Ctrl-C let tofu finish its own graceful stop before we continue
+        raise
+    if check and rc:
+        raise subprocess.CalledProcessError(rc, cmd)
+    return subprocess.CompletedProcess(cmd, rc)
 
 
 def tofu_outputs(cwd: Path = INFRA) -> dict:
@@ -267,8 +340,8 @@ def preflight(month: str | None, force: bool = False) -> str:
 # ---------------------------------------------------------------------------
 def up() -> None:
     log("tofu apply (ephemeral stack)")
-    tofu("init", "-input=false", capture=False)
-    tofu("apply", "-auto-approve", "-input=false", capture=False)
+    tofu("init", "-input=false", "-no-color", capture=False)
+    tofu("apply", "-auto-approve", "-input=false", "-no-color", capture=False)
 
 
 def console_output(instance_id: str) -> str:
@@ -343,7 +416,37 @@ def run(month: str, timeout_h: float = 6) -> None:
                 log(f"--- last lines of {task} log ---\n" + "\n".join(logs.text.splitlines()[-40:]))
         raise SystemExit(f"pipeline run {run_id} ended in state {state!r}")
     log("pipeline succeeded")
+    report_export(url, auth)
+
+    # Independent check from your Mac: the dashboard data really has the new month
+    latest = dashboard_latest_month(dashboard_bucket())
+    if latest != month:
+        raise SystemExit(f"dashboard CSV runs through {latest}, expected {month}: the export did not update it")
+    log(f"dashboard CSV now runs through {latest}")
     fetch(strict=True)
+
+
+def report_export(url: str, auth: tuple[str, str]) -> None:
+    """Show the export DAG's run (it is triggered by the pipeline's last task)."""
+    api = f"{url}/api/v1/dags/{EXPORT_DAG}/dagRuns"
+    try:
+        runs = requests.get(api, auth=auth, timeout=30,
+                            params={"order_by": "-execution_date", "limit": 1}).json()["dag_runs"]
+        if not runs:
+            log(f"{EXPORT_DAG}: no run found")
+            return
+        run_id, state = runs[0]["dag_run_id"], runs[0]["state"]
+        log(f"{EXPORT_DAG} run {run_id}: {state}")
+        tis = requests.get(f"{api}/{run_id}/taskInstances", auth=auth, timeout=30).json()["task_instances"]
+        for ti in tis:
+            log(f"  {ti['task_id']}: {ti['state']}")
+            text = requests.get(f"{api}/{run_id}/taskInstances/{ti['task_id']}/logs/{max(1, ti['try_number'])}",
+                                auth=auth, timeout=60, headers={"Accept": "text/plain"}).text
+            for line in text.splitlines():
+                if "Exported" in line:
+                    log("    " + line.split(" - ", 1)[-1].strip())
+    except (requests.RequestException, KeyError, ValueError) as exc:
+        log(f"(could not read {EXPORT_DAG} details: {exc})")
 
 
 # ---------------------------------------------------------------------------
@@ -413,6 +516,56 @@ def purge_dashboard_bucket() -> None:
     log(f"purge: removed {len(doomed)} object versions/delete markers from s3://{bucket}")
 
 
+_EC2_DESCRIBE = {  # ARN resource type -> (describe call, id parameter, result key)
+    "instance": ("describe_instances", "InstanceIds", "Reservations"),
+    "volume": ("describe_volumes", "VolumeIds", "Volumes"),
+    "vpc": ("describe_vpcs", "VpcIds", "Vpcs"),
+    "subnet": ("describe_subnets", "SubnetIds", "Subnets"),
+    "security-group": ("describe_security_groups", "GroupIds", "SecurityGroups"),
+    "internet-gateway": ("describe_internet_gateways", "InternetGatewayIds", "InternetGateways"),
+    "route-table": ("describe_route_tables", "RouteTableIds", "RouteTables"),
+    "elastic-ip": ("describe_addresses", "AllocationIds", "Addresses"),
+    "key-pair": ("describe_key_pairs", "KeyPairIds", "KeyPairs"),
+    "network-interface": ("describe_network_interfaces", "NetworkInterfaceIds", "NetworkInterfaces"),
+}
+
+
+def still_exists(arn: str) -> bool:
+    """Ask the owning service whether a resource the tagging API lists is really still there."""
+    from botocore.exceptions import ClientError
+
+    parts = arn.split(":", 5)
+    service, resource = parts[2], parts[5]
+    try:
+        if service == "ec2":
+            rtype, rid = resource.split("/", 1)
+            if rtype not in _EC2_DESCRIBE:
+                return True  # unknown type: report it rather than guess
+            call, param, key = _EC2_DESCRIBE[rtype]
+            found = getattr(boto3.client("ec2", region_name=REGION), call)(**{param: [rid]})[key]
+            if rtype == "instance":
+                states = [i["State"]["Name"] for r in found for i in r["Instances"]]
+                return any(st != "terminated" for st in states)
+            return bool(found)
+        if service == "s3":
+            boto3.client("s3", region_name=REGION).head_bucket(Bucket=resource)
+            return True
+        if service == "iam" and resource.startswith("role/"):
+            boto3.client("iam").get_role(RoleName=resource.split("/")[-1])
+            return True
+        if service == "redshift-serverless":
+            # Listed by UUID; the explicit name-based checks above already cover these
+            rs = boto3.client("redshift-serverless", region_name=REGION)
+            return any(w["workgroupArn"] == arn for w in rs.list_workgroups()["workgroups"]) or \
+                any(n["namespaceArn"] == arn for n in rs.list_namespaces()["namespaces"])
+    except ClientError as exc:
+        code = exc.response["Error"]["Code"]
+        if "NotFound" in code or code in ("404", "NoSuchBucket", "NoSuchEntity", "InvalidKeyPair.NotFound"):
+            return False
+        raise
+    return True
+
+
 def verify(quiet: bool = False) -> list[str]:
     """Return a list of everything that should not exist between runs."""
     problems: list[str] = []
@@ -468,12 +621,16 @@ def verify(quiet: bool = False) -> list[str]:
     for key in EXPORT_KEYS - current:
         problems.append(f"s3://{bucket}/{key} is MISSING: the dashboard will break")
 
-    # catch-all: anything else still tagged with the project
+    # catch-all: anything else still tagged with the project. The tagging API
+    # keeps listing deleted resources for up to an hour, so each hit is checked
+    # against the service itself before it counts.
     tagging = boto3.client("resourcegroupstaggingapi", region_name=REGION)
     for page in tagging.get_paginator("get_resources").paginate(TagFilters=[{"Key": "Project", "Values": [PROJECT]}]):
         for res in page["ResourceTagMappingList"]:
             arn = res["ResourceARN"]
-            if arn != f"arn:aws:s3:::{bucket}" and not any(arn.split("/")[-1] in p for p in problems):
+            if arn == f"arn:aws:s3:::{bucket}" or any(arn.split("/")[-1] in p for p in problems):
+                continue
+            if still_exists(arn):
                 problems.append(f"tagged resource {arn}")
 
     if not quiet:
@@ -491,9 +648,9 @@ def down(force: bool = False) -> None:
         raise SystemExit(f"NOT destroying: could not copy {failures} to {MASTER_DIR}. "
                          "Fix and rerun `make aws-down`, or `make aws-down DESTROY_ANYWAY=1` to destroy anyway.")
     log("tofu destroy (ephemeral stack)")
-    tofu("init", "-input=false", capture=False)
+    tofu("init", "-input=false", "-no-color", capture=False)
     for attempt in (1, 2):
-        res = tofu("destroy", "-auto-approve", "-input=false", capture=False, check=False)
+        res = tofu("destroy", "-auto-approve", "-input=false", "-no-color", capture=False, check=False)
         if res.returncode == 0:
             break
         log(f"tofu destroy attempt {attempt} failed; retrying")
@@ -531,6 +688,27 @@ def main() -> None:
     signal.signal(signal.SIGHUP, _interrupt)
 
     cmd = args.command
+    log_path = start_log(cmd, args.month)
+    log(f"log file: {log_path.relative_to(ROOT)}")
+    try:
+        dispatch(cmd, args)
+    except SystemExit as exc:
+        if exc.code not in (0, None):
+            if not isinstance(exc.code, int):
+                print(exc.code, file=sys.stderr)
+            log(f"FAILED. Full log: {log_path}")
+            raise SystemExit(1)
+        log(f"Full log: {log_path}")
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        log(f"FAILED. Full log: {log_path}")
+        raise SystemExit(1)
+    else:
+        log(f"Full log: {log_path}")
+
+
+def dispatch(cmd: str, args: argparse.Namespace) -> None:
     if cmd == "preflight":
         preflight(args.month, args.force)
     elif cmd == "up":
@@ -544,7 +722,8 @@ def main() -> None:
     elif cmd == "purge":
         purge_dashboard_bucket()
     elif cmd == "verify":
-        sys.exit(1 if verify() else 0)
+        if verify():
+            raise SystemExit("verify found leftovers")
     elif cmd == "down":
         down(args.destroy_even_if_fetch_fails)
     elif cmd == "all":

@@ -38,8 +38,16 @@ models:
         description: "Female beneficiaries."
       - name: ma_penetration_rate
         description: "Medicare Advantage beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100
       - name: ffs_penetration_rate
         description: "Fee-for-Service beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100
 
   - name: mart_enrollment_by_state
     description: "Annual Medicare enrollment by state using CMS annual snapshot rows. One row per state per year. Excludes territories with unknown state codes. Used for the choropleth map and state-level table in the dashboard."
@@ -81,5 +89,13 @@ models:
         description: "Female beneficiaries."
       - name: ma_penetration_rate
         description: "Medicare Advantage beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100
       - name: ffs_penetration_rate
         description: "Fee-for-Service beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
+        tests:
+          - dbt_utils.accepted_range:
+              min_value: 0
+              max_value: 100

@@ -16,6 +16,17 @@ def get_var(key, default=None):
         return os.getenv(key, default)
 
 
+def field_value(field: dict):
+    """Value of one Redshift Data API field. Checks keys explicitly so a real
+    0 (or empty string) is kept instead of turning into a blank."""
+    if field.get("isNull"):
+        return None
+    for key in ("stringValue", "longValue", "doubleValue", "booleanValue"):
+        if key in field:
+            return field[key]
+    return None
+
+
 def query_to_dataframe(client, workgroup: str, database: str, sql: str) -> pd.DataFrame:
     """Execute a Redshift Data API query and return results as a DataFrame."""
     import time
@@ -35,13 +46,18 @@ def query_to_dataframe(client, workgroup: str, database: str, sql: str) -> pd.Da
             raise RuntimeError(f"Query failed: {desc.get('Error')}")
         time.sleep(2)
 
-    results = client.get_statement_result(Id=statement_id)
-    columns = [col["name"] for col in results["ColumnMetadata"]]
-    rows = [
-        [field.get("stringValue") or field.get("doubleValue") or field.get("longValue")
-         for field in record]
-        for record in results["Records"]
-    ]
+    # Read every page of the result, not just the first
+    columns: list[str] = []
+    rows: list[list] = []
+    kwargs = {"Id": statement_id}
+    while True:
+        page = client.get_statement_result(**kwargs)
+        if not columns:
+            columns = [col["name"] for col in page["ColumnMetadata"]]
+        rows.extend([field_value(field) for field in record] for record in page["Records"])
+        if not page.get("NextToken"):
+            break
+        kwargs["NextToken"] = page["NextToken"]
     return pd.DataFrame(rows, columns=columns)
 
 
@@ -86,6 +102,9 @@ def export_marts_to_s3(**context) -> None:
 
     for export in exports:
         df = query_to_dataframe(redshift, workgroup, "medicare_db", export["sql"])
+        if df.empty:
+            # Never replace the dashboard's data with an empty file
+            raise ValueError(f"{export['description']} query returned no rows; not overwriting {export['key']}")
         upload_to_s3(s3, df, bucket, export["key"])
         logger.info(f"Exported {len(df)} rows → s3://{bucket}/{export['key']}")
 

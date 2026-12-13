@@ -1,5 +1,12 @@
+{#
+  Redshift permissions bootstrap, run by on-run-start before every dbt run.
+
+  Nothing is hardcoded: the admin user and database come from the dbt target
+  (dbt_profiles/profiles.yml -> REDSHIFT_ADMIN_USER / medicare_db), and the IAM
+  role from the `pipeline_iam_role` var (default matches infra/iam.tf).
+#}
 {% macro grant_pipeline_permissions() %}
-  {% set role_user = 'IAMR:medicare-analytics-ec2-airflow-role' %}
+  {% set role_user = 'IAMR:' ~ var('pipeline_iam_role', 'medicare-analytics-ec2-airflow-role') %}
 
   {% if execute and target.type == 'redshift' %}
     {# Create the IAM user only if absent. Redshift lacks CREATE USER IF NOT EXISTS. #}
@@ -12,16 +19,15 @@
       CREATE USER "{{ role_user }}" WITH PASSWORD DISABLE;
     {% endif %}
 
-    GRANT ALL ON DATABASE medicare_db TO "{{ role_user }}";
+    GRANT ALL ON DATABASE "{{ target.database }}" TO "{{ role_user }}";
     GRANT ALL ON SCHEMA public TO "{{ role_user }}";
-    CREATE SCHEMA IF NOT EXISTS dbt_medicare;
-    GRANT ALL ON SCHEMA dbt_medicare TO "{{ role_user }}";
-    ALTER SCHEMA dbt_medicare OWNER TO "{{ role_user }}";
+    CREATE SCHEMA IF NOT EXISTS {{ target.schema }};
+    GRANT ALL ON SCHEMA {{ target.schema }} TO "{{ role_user }}";
+    ALTER SCHEMA {{ target.schema }} OWNER TO "{{ role_user }}";
 
-    GRANT SELECT ON ALL TABLES IN SCHEMA dbt_medicare
-      TO "IAMR:medicare-analytics-ec2-airflow-role";
+    GRANT SELECT ON ALL TABLES IN SCHEMA {{ target.schema }} TO "{{ role_user }}";
 
-    ALTER DEFAULT PRIVILEGES FOR USER medicare_admin IN SCHEMA dbt_medicare
-      GRANT SELECT ON TABLES TO "IAMR:medicare-analytics-ec2-airflow-role";
+    ALTER DEFAULT PRIVILEGES FOR USER "{{ target.user }}" IN SCHEMA {{ target.schema }}
+      GRANT SELECT ON TABLES TO "{{ role_user }}";
   {% endif %}
 {% endmacro %}

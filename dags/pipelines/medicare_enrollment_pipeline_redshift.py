@@ -113,6 +113,26 @@ NUMERIC_COLS = [
     "PRSCRPTN_DRUG_NO_LIS_BENES",
 ]
 
+# Text columns and their Redshift widths, in the order CMS publishes them
+TEXT_COL_TYPES = {
+    "YEAR": "VARCHAR(10)",
+    "MONTH": "VARCHAR(10)",
+    "BENE_GEO_LVL": "VARCHAR(50)",
+    "BENE_STATE_ABRVTN": "VARCHAR(2)",
+    "BENE_STATE_DESC": "VARCHAR(100)",
+    "BENE_COUNTY_DESC": "VARCHAR(100)",
+    "BENE_FIPS_CD": "VARCHAR(5)",
+}
+
+# The single source of truth for column order. Redshift COPY from parquet maps
+# columns by POSITION, not name, so the parquet file and the table DDL must
+# both follow this list exactly. The download writes it in this order and
+# validate_raw_data fails if anything differs.
+EXPECTED_COLUMNS = list(TEXT_COL_TYPES) + NUMERIC_COLS
+
+MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
+               "August", "September", "October", "November", "December"]
+
 
 def get_var(key: str, default: str = "") -> str:
     """Read from Airflow Variables with environment variable fallback."""
@@ -263,18 +283,24 @@ def download_from_api(**context) -> str:
     tmp_path = out_path.with_suffix(".parquet.tmp")
     writer = None
     schema = None
-    columns = None
     total_rows = 0
     try:
         reader = pd.read_json(
             partial_path, lines=True, chunksize=50_000, dtype=False, convert_dates=False
         )
         for chunk in reader:
-            if columns is None:
-                columns = list(chunk.columns)
-            chunk = chunk.reindex(columns=columns)
-            numeric = [c for c in NUMERIC_COLS if c in columns]
-            text = [c for c in columns if c not in numeric]
+            if writer is None:
+                # Fail on schema drift instead of loading shifted columns
+                missing = sorted(set(EXPECTED_COLUMNS) - set(chunk.columns))
+                extra = sorted(set(chunk.columns) - set(EXPECTED_COLUMNS))
+                if missing or extra:
+                    raise ValueError(
+                        f"CMS API columns changed. Missing: {missing}. Unexpected: {extra}. "
+                        "Update EXPECTED_COLUMNS, the Redshift table and dbt models together."
+                    )
+            chunk = chunk.reindex(columns=EXPECTED_COLUMNS)
+            numeric = NUMERIC_COLS
+            text = list(TEXT_COL_TYPES)
             chunk[numeric] = chunk[numeric].apply(pd.to_numeric, errors="coerce")
             chunk[text] = chunk[text].astype("string")
 
@@ -301,20 +327,48 @@ def download_from_api(**context) -> str:
 
 
 def validate_raw_data(**context) -> None:
-    """Check the parquet file has expected shape and columns before loading."""
+    """Check the parquet before loading: row count, exact column order, and that
+    the data really is the release_month this run is labelled with."""
+    import pyarrow.parquet as pq
+
     parquet_path = context["ti"].xcom_pull(task_ids="download_from_api", key="parquet_path")
-    df = pd.read_parquet(parquet_path)
+    release_month = context["dag_run"].conf["release_month"]
+    pf = pq.ParquetFile(parquet_path)
 
     min_expected_rows = 100_000
-    assert len(df) >= min_expected_rows, (
-        f"Row count too low: {len(df):,} — expected at least {min_expected_rows:,}. "
+    n_rows = pf.metadata.num_rows
+    assert n_rows >= min_expected_rows, (
+        f"Row count too low: {n_rows:,} — expected at least {min_expected_rows:,}. "
         "Possible incomplete download."
     )
 
-    missing = set(c.lower() for c in NUMERIC_COLS) - set(df.columns.str.lower())
-    assert not missing, f"Missing expected columns (schema drift?): {missing}"
+    # COPY maps by position: the file must match EXPECTED_COLUMNS exactly
+    actual = pf.schema_arrow.names
+    if actual != EXPECTED_COLUMNS:
+        diffs = [f"#{i}: expected {e!r}, got {a!r}"
+                 for i, (e, a) in enumerate(zip(EXPECTED_COLUMNS, actual)) if e != a]
+        raise ValueError(
+            f"Parquet columns do not match EXPECTED_COLUMNS ({len(actual)} vs {len(EXPECTED_COLUMNS)} "
+            f"columns). First differences: {diffs[:5]}"
+        )
 
-    logger.info("Validation passed: %d rows, %d columns", len(df), len(df.columns))
+    # The latest national month in the data must be the month we are labelling it
+    t = pq.read_table(parquet_path, columns=["YEAR", "MONTH", "BENE_GEO_LVL"])
+    months = {
+        (int(y), MONTH_NAMES.index(m) + 1)
+        for y, m, g in zip(t["YEAR"].to_pylist(), t["MONTH"].to_pylist(), t["BENE_GEO_LVL"].to_pylist())
+        if g == "National" and m in MONTH_NAMES
+    }
+    latest_y, latest_m = max(months)
+    latest = f"{latest_y}-{latest_m:02d}"
+    if latest != release_month:
+        raise ValueError(
+            f"Downloaded data runs through {latest}, but this run is release_month={release_month}. "
+            "CMS has either not published that month yet or already published a newer one; "
+            f"rerun with release_month={latest}."
+        )
+
+    logger.info("Validation passed: %d rows, %d columns, data through %s", n_rows, len(actual), latest)
 
 
 def upload_to_s3(**context) -> str:
@@ -330,11 +384,16 @@ def upload_to_s3(**context) -> str:
 
     s3_client = boto3.client("s3")
 
-    # Skip if already uploaded
+    # Skip only if the same file is already there (a forced re-download replaces it)
     try:
-        s3_client.head_object(Bucket=s3_bucket, Key=s3_key)
-        logger.info("File already exists in S3, skipping upload: %s", s3_uri)
-    except s3_client.exceptions.ClientError:
+        remote_size = s3_client.head_object(Bucket=s3_bucket, Key=s3_key)["ContentLength"]
+    except s3_client.exceptions.ClientError as exc:
+        if exc.response["Error"]["Code"] not in ("404", "NoSuchKey", "NotFound"):
+            raise
+        remote_size = None
+    if remote_size == parquet_path.stat().st_size:
+        logger.info("Same file already in S3, skipping upload: %s", s3_uri)
+    else:
         logger.info("Uploading %s to %s", parquet_path, s3_uri)
         s3_client.upload_file(str(parquet_path), s3_bucket, s3_key)
         logger.info("Upload complete: %s", s3_uri)
@@ -373,69 +432,14 @@ def load_s3_to_redshift(**context) -> None:
                 raise RuntimeError(f"Redshift statement failed: {desc.get('Error')}")
             time.sleep(2)
 
-    # Create table if not exists with distribution and sort keys for query performance
+    # Create table if not exists with distribution and sort keys for query performance.
+    # Columns come from EXPECTED_COLUMNS so the table can never drift from the file.
+    column_ddl = ",\n            ".join(
+        f"{col.lower():<45} {TEXT_COL_TYPES.get(col, 'DOUBLE PRECISION')}" for col in EXPECTED_COLUMNS
+    )
     run_sql(f"""
         CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}.{TARGET_TABLE} (
-            year                                          VARCHAR(10),
-            month                                         VARCHAR(10),
-            bene_geo_lvl                                  VARCHAR(50),
-            bene_state_abrvtn                             VARCHAR(2),
-            bene_state_desc                               VARCHAR(100),
-            bene_county_desc                              VARCHAR(100),
-            bene_fips_cd                                  VARCHAR(5),
-            tot_benes                                     DOUBLE PRECISION,
-            orgnl_mdcr_benes                              DOUBLE PRECISION,
-            ma_and_oth_benes                              DOUBLE PRECISION,
-            aged_tot_benes                                DOUBLE PRECISION,
-            aged_esrd_benes                               DOUBLE PRECISION,
-            aged_no_esrd_benes                            DOUBLE PRECISION,
-            dsbld_tot_benes                               DOUBLE PRECISION,
-            dsbld_esrd_and_esrd_only_benes                DOUBLE PRECISION,
-            dsbld_no_esrd_benes                           DOUBLE PRECISION,
-            male_tot_benes                                DOUBLE PRECISION,
-            female_tot_benes                              DOUBLE PRECISION,
-            white_tot_benes                               DOUBLE PRECISION,
-            black_tot_benes                               DOUBLE PRECISION,
-            api_tot_benes                                 DOUBLE PRECISION,
-            hspnc_tot_benes                               DOUBLE PRECISION,
-            natind_tot_benes                              DOUBLE PRECISION,
-            othr_tot_benes                                DOUBLE PRECISION,
-            age_lt_25_benes                               DOUBLE PRECISION,
-            age_25_to_44_benes                            DOUBLE PRECISION,
-            age_45_to_64_benes                            DOUBLE PRECISION,
-            age_65_to_69_benes                            DOUBLE PRECISION,
-            age_70_to_74_benes                            DOUBLE PRECISION,
-            age_75_to_79_benes                            DOUBLE PRECISION,
-            age_80_to_84_benes                            DOUBLE PRECISION,
-            age_85_to_89_benes                            DOUBLE PRECISION,
-            age_90_to_94_benes                            DOUBLE PRECISION,
-            age_gt_94_benes                               DOUBLE PRECISION,
-            dual_tot_benes                                DOUBLE PRECISION,
-            full_dual_tot_benes                           DOUBLE PRECISION,
-            part_dual_tot_benes                           DOUBLE PRECISION,
-            nodual_tot_benes                              DOUBLE PRECISION,
-            qmb_only_benes                                DOUBLE PRECISION,
-            qmb_plus_benes                                DOUBLE PRECISION,
-            slmb_only_benes                               DOUBLE PRECISION,
-            slmb_plus_benes                               DOUBLE PRECISION,
-            qdwi_qi_benes                                 DOUBLE PRECISION,
-            othr_full_dual_mdcd_benes                     DOUBLE PRECISION,
-            a_b_tot_benes                                 DOUBLE PRECISION,
-            a_b_orgnl_mdcr_benes                          DOUBLE PRECISION,
-            a_b_ma_and_oth_benes                          DOUBLE PRECISION,
-            a_tot_benes                                   DOUBLE PRECISION,
-            a_orgnl_mdcr_benes                            DOUBLE PRECISION,
-            a_ma_and_oth_benes                            DOUBLE PRECISION,
-            b_tot_benes                                   DOUBLE PRECISION,
-            b_orgnl_mdcr_benes                            DOUBLE PRECISION,
-            b_ma_and_oth_benes                            DOUBLE PRECISION,
-            prscrptn_drug_tot_benes                       DOUBLE PRECISION,
-            prscrptn_drug_pdp_benes                       DOUBLE PRECISION,
-            prscrptn_drug_mapd_benes                      DOUBLE PRECISION,
-            prscrptn_drug_deemed_eligible_full_lis_benes  DOUBLE PRECISION,
-            prscrptn_drug_full_lis_benes                  DOUBLE PRECISION,
-            prscrptn_drug_partial_lis_benes               DOUBLE PRECISION,
-            prscrptn_drug_no_lis_benes                    DOUBLE PRECISION
+            {column_ddl}
         )
         DISTKEY (bene_state_abrvtn)
         SORTKEY (year, month, bene_state_abrvtn);
