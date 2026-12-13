@@ -7,10 +7,9 @@
 !dbt_profiles/
 !medicare_dbt/
 
-# Never bake local build artefacts or a host-generated lock file into the image
+# Never bake local build artefacts into the image
 **/__pycache__
 medicare_dbt/target
 medicare_dbt/logs
 medicare_dbt/dbt_packages
-medicare_dbt/package-lock.yml
 dbt_profiles/.user.yml
