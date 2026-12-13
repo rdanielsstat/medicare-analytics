@@ -538,4 +538,4 @@ The DAGs and the ingestion module log with Python's `logging` module at `INFO` l
 
 ## Acknowledgments
 
-This project was built as part of the February to March 2026 cohort of the [Data Engineering Zoomcamp](https://github.com/DataTalksClub/data-engineering-zoomcamp) by [Alexey Grigorev](https://github.com/alexeygrigorev) and [DataTalks.Club](https://datatalks.club).
+This project was built as part of the February 2026 cohort of the [Data Engineering Zoomcamp](https://github.com/DataTalksClub/data-engineering-zoomcamp) by [Alexey Grigorev](https://github.com/alexeygrigorev) and [DataTalks.Club](https://datatalks.club).
