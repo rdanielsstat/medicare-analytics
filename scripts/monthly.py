@@ -413,7 +413,7 @@ def run(month: str, timeout_h: float = 6) -> None:
                 tri = max([1] + [t["try_number"] for t in tis if t["task_id"] == task])
                 logs = requests.get(f"{api}/{run_id}/taskInstances/{task}/logs/{tri}", auth=auth, timeout=60,
                                     headers={"Accept": "text/plain"})
-                log(f"--- last lines of {task} log ---\n" + "\n".join(logs.text.splitlines()[-40:]))
+                log(f"--- last lines of {task} log ---\n" + "\n".join(logs.content.decode("utf-8", "replace").splitlines()[-40:]))
         raise SystemExit(f"pipeline run {run_id} ended in state {state!r}")
     log("pipeline succeeded")
     report_export(url, auth)
@@ -427,6 +427,8 @@ def run(month: str, timeout_h: float = 6) -> None:
 
 
 def report_export(url: str, auth: tuple[str, str]) -> None:
+    # Task logs are decoded as UTF-8 explicitly: Airflow sends no charset, so
+    # requests would guess Latin-1 and garble characters like the → arrow.
     """Show the export DAG's run (it is triggered by the pipeline's last task)."""
     api = f"{url}/api/v1/dags/{EXPORT_DAG}/dagRuns"
     try:
@@ -441,7 +443,7 @@ def report_export(url: str, auth: tuple[str, str]) -> None:
         for ti in tis:
             log(f"  {ti['task_id']}: {ti['state']}")
             text = requests.get(f"{api}/{run_id}/taskInstances/{ti['task_id']}/logs/{max(1, ti['try_number'])}",
-                                auth=auth, timeout=60, headers={"Accept": "text/plain"}).text
+                                auth=auth, timeout=60, headers={"Accept": "text/plain"}).content.decode("utf-8", "replace")
             for line in text.splitlines():
                 if "Exported" in line:
                     log("    " + line.split(" - ", 1)[-1].strip())
