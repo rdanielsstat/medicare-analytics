@@ -1,0 +1,49 @@
+# -----------------------------------------------------------------------------
+# Local development overlay (Mac). Used by `make up`:
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build
+#
+# Adds: Postgres port for local tools, pgAdmin, live-mounted DAG/src code, and
+# downloads written straight into the local master folder data/raw/enrollment.
+# dbt changes need an image rebuild (`make up` rebuilds) since dbt is baked in.
+# -----------------------------------------------------------------------------
+
+x-local-mounts: &local-mounts
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - ./src:/opt/airflow/src:ro
+    - ./data/raw/enrollment:/opt/airflow/data/raw/enrollment
+    - ./logs:/opt/airflow/logs
+
+services:
+  postgres:
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+
+  airflow-init:
+    <<: *local-mounts
+
+  airflow-scheduler:
+    <<: *local-mounts
+
+  airflow-webserver:
+    <<: *local-mounts
+
+  pgadmin:
+    image: dpage/pgadmin4
+    container_name: pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
+    volumes:
+      - pgadmin_data:/var/lib/pgadmin
+    ports:
+      - "8085:80"
+    networks:
+      - medicare-network
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgadmin_data:

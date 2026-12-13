@@ -1,24 +1,31 @@
-# Copy this file to terraform.tfvars and fill in your values
-# terraform.tfvars is gitignored — never commit it
+# Copy to terraform.tfvars and fill in. terraform.tfvars is gitignored (and CI
+# fails if it is ever committed). `make aws-preflight` validates this file.
 
-aws_region     = "us-east-1"
-environment    = "dev"
-project        = "medicare-analytics"
+aws_region  = "us-east-1"
+environment = "dev"
+project     = "medicare-analytics"
 
-# S3
-# Must be globally unique across all AWS accounts
-s3_raw_bucket_name = "medicare-analytics-raw-your-unique-suffix"
+# Persistent bucket the dashboard reads (adopted by infra/persistent)
+dashboard_bucket_name = "medicare-analytics-raw-your-unique-suffix"
 
 # Redshift Serverless
-redshift_admin_username = "admin"
-redshift_admin_password = "your-strong-password-here"
+# Password: 8-64 chars, upper + lower + digit, none of ' " \ / @ or spaces
+redshift_admin_username = "medicare_admin"
+redshift_admin_password = "your-Strong-passw0rd"
 redshift_database_name  = "medicare_db"
 redshift_base_capacity  = 32
 
 # EC2
 ec2_instance_type = "t3.large"
-ec2_key_pair_name = "your-key-pair-name"
+# Public half of your EC2 key (derive it with: ssh-keygen -y -f key.pem > key.pub)
+ssh_public_key_path = "~/.ssh/your-key.pub"
 
-# Your home IP in CIDR notation — find it at https://checkip.amazonaws.com
-# Add /32 to the end e.g. "1.2.3.4/32"
+# Your current IP in CIDR notation (https://checkip.amazonaws.com + "/32").
+# Preflight fails if your IP has changed.
 allowed_ssh_cidr = "your-ip/32"
+
+# Airflow UI / REST API login for user "admin" (no single quotes)
+airflow_admin_password = "choose-a-password"
+
+# Branch or tag the instance clones; push your commits before running
+git_ref = "main"

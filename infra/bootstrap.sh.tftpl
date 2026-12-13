@@ -1,0 +1,50 @@
+#!/bin/bash
+# -----------------------------------------------------------------------------
+# First-boot bootstrap for the Airflow EC2 instance.
+# Rendered by OpenTofu from infra/bootstrap.sh.tftpl; runs once via cloud-init.
+# Progress: /var/log/medicare-bootstrap.log on the instance, or from your Mac
+#   aws ec2 get-console-output --latest --instance-id <id>
+# -----------------------------------------------------------------------------
+set -euo pipefail
+exec > >(tee -a /var/log/medicare-bootstrap.log) 2>&1
+trap 'echo "MEDICARE_BOOTSTRAP_FAILED at line $LINENO" | tee /dev/console' ERR
+
+# Safety net: never outlive an abandoned run (instance terminates on shutdown)
+shutdown -h +${max_minutes} "medicare-analytics max lifetime reached"
+
+echo "== install docker + git (versions locked by the pinned AL2023 AMI)"
+dnf install -y docker git
+systemctl enable --now docker
+usermod -aG docker ec2-user
+
+echo "== install pinned compose ${compose_version} and buildx ${buildx_version}"
+PLUGINS=/usr/local/lib/docker/cli-plugins
+mkdir -p "$PLUGINS"
+curl -fsSL --retry 5 -o "$PLUGINS/docker-compose" \
+  "https://github.com/docker/compose/releases/download/${compose_version}/docker-compose-linux-x86_64"
+curl -fsSL --retry 5 -o "$PLUGINS/docker-buildx" \
+  "https://github.com/docker/buildx/releases/download/${buildx_version}/buildx-${buildx_version}.linux-amd64"
+chmod +x "$PLUGINS/docker-compose" "$PLUGINS/docker-buildx"
+docker compose version
+docker buildx version
+
+echo "== clone ${git_repo_url} @ ${git_ref}"
+APP=/home/ec2-user/medicare-analytics
+git clone --depth 1 --branch "${git_ref}" "${git_repo_url}" "$APP"
+cd "$APP"
+git log -1 --format='commit %H %s'
+
+echo "== write .env"
+umask 077
+echo '${env_b64}' | base64 -d > .env
+{
+  echo "POSTGRES_PASSWORD='$(openssl rand -hex 24)'"
+  echo "AIRFLOW_FERNET_KEY='$(openssl rand -base64 32 | tr '+/' '-_')'"
+  echo "AIRFLOW_SECRET_KEY='$(openssl rand -hex 32)'"
+} >> .env
+chown -R ec2-user:ec2-user "$APP"
+
+echo "== build and start the stack"
+docker compose up -d --build
+
+echo "MEDICARE_BOOTSTRAP_OK" | tee /dev/console

@@ -22,7 +22,7 @@ resource "aws_redshiftserverless_workgroup" "main" {
   workgroup_name = "${var.project}-workgroup"
   base_capacity  = var.redshift_base_capacity
 
-  subnet_ids         = [
+  subnet_ids = [
     aws_subnet.public_a.id,
     aws_subnet.public_b.id,
     aws_subnet.public_c.id,

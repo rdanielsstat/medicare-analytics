@@ -24,6 +24,8 @@ This project builds a production-style pipeline that automates that process end-
 
 The Redshift Serverless workgroup is provisioned as **VPC-private** (`publicly_accessible = false`). All warehouse access happens from within the VPC — the Airflow EC2 instance connects over the private endpoint — so the warehouse is never exposed to the public internet.
 
+The AWS environment is **ephemeral by design**: every monthly run builds it from scratch with one command and destroys it afterwards. The only AWS resource that outlives a run is the S3 bucket holding the two CSVs the dashboard reads. Teardown is automatic, verified, and happens even when a run fails.
+
 ## Architecture
 
 ### Cloud Pipeline (AWS)
@@ -34,7 +36,7 @@ flowchart LR
     subgraph DAG1 ["DAG: medicare_enrollment_pipeline_redshift"]
         subgraph EC2 ["Apache Airflow (EC2)"]
             B[Download & validate]
-            B --> C[Upload to S3]
+            B --> C[Upload to S3 staging]
             C --> D[COPY to Redshift]
             D --> E
 
@@ -45,15 +47,17 @@ flowchart LR
         end
     end
 
-    subgraph DAG2 ["DAG: medicare_dashboard_export"]
+    subgraph DAG2 ["DAG: medicare_dashboard_export (triggered by DAG1)"]
         K[Query Redshift\nExport to S3]
     end
 
-    G[(S3\nRaw Parquet)]
+    G[(S3 staging bucket\nRaw Parquet, ephemeral)]
+    L[(Local master copy\ndata/raw/enrollment)]
     H[(Redshift Serverless\nmedicare_monthly_enrollment)]
-    I[(S3\nCSV Exports)]
+    I[(S3 dashboard bucket\n2 CSV exports, persistent)]
 
     C --> G
+    G -. fetched before teardown .-> L
     D --> H
     F --> H
     H --> K
@@ -106,10 +110,10 @@ The data dictionary is included at `docs/Medicare Monthly Enrollment Data Dictio
 
 | Layer              | Local                         | Cloud                      |
 |--------------------|-------------------------------|----------------------------|
-| Orchestration      | Apache Airflow 2.9.0 (Docker) | Apache Airflow 2.7.2 (EC2) |
-| Data Lake          | Docker volume                 | Amazon S3                  |
+| Orchestration      | Apache Airflow 2.9.0 (Docker) | Apache Airflow 2.9.0 (Docker on EC2) |
+| Data Lake          | Local folder                  | Amazon S3                  |
 | Data Warehouse     | PostgreSQL 17 (Docker)        | Amazon Redshift Serverless |
-| Transformations    | dbt-postgres                  | dbt-redshift               |
+| Transformations    | dbt-postgres 1.8 (pinned)     | dbt-redshift 1.8 (pinned)  |
 | Infrastructure     | Docker Compose                | OpenTofu (IaC)             |
 | Dashboard          | Streamlit (local)             | Streamlit Community Cloud  |
 | Package Management | uv                            | uv                         |
@@ -119,63 +123,37 @@ The data dictionary is included at `docs/Medicare Monthly Enrollment Data Dictio
 
 ```
 medicare-analytics/
-├── .github/
-│   └── workflows/
-│       └── ci.yml                                          # GitHub Actions CI
+├── .github/workflows/ci.yml                 # Secrets guard, lint, dbt validation
 ├── dags/
 │   ├── pipelines/
-│   │   ├── medicare_enrollment_pipeline_postgres.py        # Local pipeline DAG
-│   │   └── medicare_enrollment_pipeline_redshift.py        # AWS pipeline DAG
+│   │   ├── medicare_enrollment_pipeline_postgres.py   # Local pipeline DAG
+│   │   └── medicare_enrollment_pipeline_redshift.py   # AWS pipeline DAG
 │   └── exports/
-│       └── enrollment_dashboard_export.py                  # Export marts to S3
-├── dashboards/
-│   └── app.py                                              # Streamlit dashboard
-├── dbt_profiles/
-│   └── profiles.yml                                        # dbt connection profiles
-├── docs/
-│   ├── catalog.json                                        # dbt docs catalog
-│   ├── index.html                                          # dbt docs site
-│   ├── manifest.json                                       # dbt docs manifest
-│   └── Medicare Monthly Enrollment Data Dictionary.pdf
-├── infra/                                                  # OpenTofu IaC
-│   ├── ec2.tf
-│   ├── iam.tf
-│   ├── main.tf
-│   ├── outputs.tf
-│   ├── redshift.tf
-│   ├── s3.tf
-│   ├── variables.tf
-│   ├── vpc.tf
-│   └── terraform.tfvars.example
-├── medicare_dbt/
-│   ├── models/
-│   │   ├── staging/
-│   │   │   ├── sources.yml
-│   │   │   ├── schema.yml
-│   │   │   └── stg_medicare_enrollment.sql
-│   │   └── marts/
-│   │       ├── schema.yml
-│   │       ├── mart_enrollment_national.sql
-│   │       └── mart_enrollment_by_state.sql
-│   └── dbt_project.yml
-├── notebooks/
-│   ├── 01_explore_enrollment_data.ipynb
-│   ├── 02_query_postgres.ipynb
-│   └── 03_app_testing.ipynb
+│       └── enrollment_dashboard_export.py             # Export marts to S3 (triggered by the AWS DAG)
+├── dashboards/app.py                        # Streamlit dashboard
+├── data/raw/enrollment/                     # Local master copy of the raw data (gitignored)
+├── dbt_profiles/profiles.yml                # dbt connection profiles
+├── docs/                                    # dbt docs site (GitHub Pages), data dictionary, images
+├── infra/                                   # OpenTofu: EPHEMERAL stack, destroyed after every run
+│   ├── bootstrap.sh.tftpl                   # EC2 first-boot script (installs, clones, starts Airflow)
+│   ├── ec2.tf  iam.tf  keypair.tf  main.tf  outputs.tf  redshift.tf  staging.tf  variables.tf  vpc.tf
+│   ├── terraform.tfvars.example
+│   └── persistent/                          # OpenTofu: PERSISTENT stack, the dashboard bucket only
+│       ├── main.tf
+│       └── s3.tf
+├── medicare_dbt/                            # dbt project (staging + marts, grants macro)
+├── notebooks/                               # Exploration notebooks
+├── scripts/monthly.py                       # Monthly AWS run: preflight, up, run, fetch, down, verify
 ├── src/
-│   ├── db/
-│   │   └── init/
-│   │       └── 01_create_airflow_db.sql
-│   ├── ingestion/
-│   │   └── medicare_enrollment.py                          # CMS API client
-│   └── loaders/
-│       ├── postgres.py                                     # PostgreSQL loader
-│       ├── redshift.py                                     # Redshift loader
-│       └── s3.py                                           # S3 loader
-├── .env.example                                           # Single env template (local + AWS)
-├── docker-compose.yml                                      # Used for both local and EC2
-├── Dockerfile.airflow
-├── setup.sh                                                # EC2 post-clone: create/chown mount dirs, start stack
+│   ├── db/init/01_create_airflow_db.sh      # Creates the Airflow metadata DB on first Postgres start
+│   ├── ingestion/medicare_enrollment.py     # CMS API client (standalone)
+│   └── loaders/                             # postgres.py, redshift.py, s3.py
+├── .dockerignore                            # Build context allowlist
+├── .env.example                             # Local development settings
+├── docker-compose.yml                       # Base stack (what runs on EC2)
+├── docker-compose.local.yml                 # Local overlay: pgAdmin, live code mounts, local data folder
+├── Dockerfile.airflow                       # Airflow image with code + pinned dbt baked in
+├── requirements-dbt.in / requirements-dbt.txt   # dbt version pins / full lock
 ├── Makefile
 └── pyproject.toml
 ```
@@ -194,21 +172,23 @@ Five-step Airflow DAG (`medicare_enrollment_pipeline_postgres`):
 
 ### Cloud Pipeline (Redshift)
 
-Six-step Airflow DAG (`medicare_enrollment_pipeline_redshift`):
+Eight-step Airflow DAG (`medicare_enrollment_pipeline_redshift`):
 
-1. `download_from_api` — fetches from the CMS API, saves parquet locally on EC2
+1. `download_from_api` — fetches from the CMS API, saves parquet on the EC2 instance
 2. `validate_raw_data` — validates raw data integrity
-3. `upload_to_s3` — uploads parquet to S3, skips if the file already exists
+3. `upload_to_s3` — uploads the parquet to the ephemeral **staging** bucket
 4. `load_s3_to_redshift` — `CREATE TABLE IF NOT EXISTS` + `TRUNCATE` + `COPY FROM S3`
-5. `run_dbt_transforms` — runs dbt against the Redshift `prod` target; the dbt `on-run-start` hook applies all required grants automatically before models build
-6. `validate_mart` — queries `dbt_medicare.mart_enrollment_national` via the Redshift Data API (reads as the EC2 IAM role, which the grants hook has granted `SELECT`)
+5. `run_dbt_transforms` — `dbt run` against the Redshift `prod` target; the dbt `on-run-start` hook applies all required grants before models build
+6. `run_dbt_tests` — `dbt test` against Redshift (the 16 data tests)
+7. `validate_mart` — queries `dbt_medicare.mart_enrollment_national` via the Redshift Data API (reads as the EC2 IAM role)
+8. `export_dashboard` — triggers `medicare_dashboard_export` and waits for it to finish
 
 ### Dashboard Export Pipeline
 
-Separate DAG (`medicare_dashboard_export`) triggered after the main pipeline completes each month:
+`medicare_dashboard_export` has no schedule; the AWS pipeline triggers it as its last step, so a run only succeeds once the dashboard data is written:
 
 - Queries both mart tables from Redshift via the Data API
-- Writes `enrollment_national.csv` and `enrollment_by_state.csv` to S3
+- Writes `enrollment_national.csv` and `enrollment_by_state.csv` to the persistent dashboard bucket under `exports/`
 - Streamlit reads these CSVs directly — no direct Redshift connection required from the dashboard
 
 ## dbt Transformations
@@ -257,11 +237,7 @@ Because the hook is idempotent and rebuild-safe, tearing down and recreating the
 - `unique` on `report_date` in `mart_enrollment_national`
 - `unique_combination_of_columns` on `(year, month)` and `(year, state)` to enforce mart grain
 
-Tests run automatically in CI against PostgreSQL. Run against Redshift after each monthly pipeline run:
-```bash
-cd medicare_dbt
-dbt test --profiles-dir ../dbt_profiles --target prod
-```
+Tests run automatically in CI against PostgreSQL, and against Redshift as the `run_dbt_tests` task of every monthly run.
 
 ### dbt Documentation
 
@@ -289,43 +265,39 @@ All numeric columns use `DOUBLE PRECISION` to match the `float64` types in the s
 
 ## Infrastructure (OpenTofu / Terraform)
 
-All AWS resources are defined as code in `infra/`:
+Infrastructure is split into two OpenTofu stacks with separate state:
+
+**Persistent stack (`infra/persistent/`)** — the dashboard bucket and nothing else. It is never destroyed (`prevent_destroy`), has versioning suspended, and may contain only the two export CSVs. Apply it once (safe to repeat): `make aws-persistent`.
+
+**Ephemeral stack (`infra/`)** — everything a run needs, created at the start of each run and destroyed at the end:
 
 | Resource            | Details                                                         |
 |---------------------|-----------------------------------------------------------------|
 | VPC                 | Dedicated VPC with 3 public subnets across 3 availability zones |
-| EC2                 | `t3.large`, Amazon Linux 2023, Elastic IP                       |
-| S3                  | Single bucket for raw parquet and CSV exports                   |
+| EC2                 | `t3.large`, pinned Amazon Linux 2023 AMI, Elastic IP, self-bootstrapping (`bootstrap.sh.tftpl`), terminates itself after `max_instance_hours` as a safety net |
+| Key pair            | Created from your local public key, destroyed with the stack    |
+| S3 staging bucket   | Raw parquet for Redshift `COPY`; `force_destroy`                |
 | Redshift Serverless | 32 RPU base capacity, `medicare_db` database, **VPC-private** (`publicly_accessible = false`) |
-| IAM — EC2 role      | S3 read/write, Redshift Data API access                         |
-| IAM — Redshift role | S3 read/write for COPY and UNLOAD operations                    |
-| Security Groups     | SSH + Airflow UI (8080) restricted to specified CIDR; Redshift (5439) reachable only from the Airflow security group |
+| IAM — EC2 role      | Staging bucket read/write, dashboard bucket `exports/` only, Redshift Data API |
+| IAM — Redshift role | Read the staging bucket for `COPY`                              |
+| Security Groups     | SSH + Airflow UI/API (8080) restricted to `allowed_ssh_cidr`; Redshift (5439) reachable only from the Airflow security group |
 
-Provision infrastructure:
-```bash
-cd infra
-cp terraform.tfvars.example terraform.tfvars
-# Fill in terraform.tfvars with your values
-tofu init
-tofu plan
-tofu apply
-```
-
-The EC2 `user_data` bootstrap script installs Docker, the Docker Compose plugin, the Docker **buildx** plugin (required by `docker compose build`), and git on first boot, so a freshly provisioned instance is build-ready with no manual setup.
-
-See the [Monthly Run Checklist](#monthly-run-checklist) for the recommended teardown sequence that preserves S3, VPC, and IAM resources between monthly runs.
+Pinned so nothing drifts between runs: the AMI (`ec2_ami_id`; `make aws-latest-ami` shows the newest), Docker Compose and buildx versions, the Airflow image (`apache/airflow:2.9.0-python3.12`), the dbt package set (`requirements-dbt.txt`), OpenTofu (`~> 1.12.0`) and the AWS provider (`.terraform.lock.hcl`). Bump any of these deliberately, never implicitly.
 
 ## CI/CD
 
 GitHub Actions runs on every push and pull request:
 
+**Secrets guard job:**
+- Fails if any `*.tfstate*`, `*.tfvars`, `.env`, `*.pem` or `*.key` file is tracked in git
+
 **Lint job:**
 - Installs `flake8`
-- Lints `dags/`, `src/`, and `dashboards/` with max line length 120
+- Lints `dags/`, `src/`, `dashboards/`, and `scripts/` with max line length 120
 
 **dbt validation job:**
 - Spins up a PostgreSQL service container and seeds a small sample source table
-- Installs `dbt-postgres`, `dbt-redshift`, and `dbt-utils` via `dbt deps`
+- Installs the same pinned dbt set as the Airflow image (`requirements-dbt.txt`) and `dbt-utils` via `dbt deps`
 - Creates a `profiles.yml` pointing to the CI PostgreSQL instance
 - Runs `dbt compile` to validate all model SQL
 - Runs `dbt run` to build the models against the CI PostgreSQL instance
@@ -381,30 +353,18 @@ cp .env.example .env
 # Edit .env with your values
 ```
 
-Required variables:
-```
-POSTGRES_USER=your_db_user
-POSTGRES_PASSWORD=your_db_password
-POSTGRES_DB=medicare_db
-POSTGRES_PORT=5432
-PGADMIN_DEFAULT_EMAIL=your_email@example.com
-PGADMIN_DEFAULT_PASSWORD=your_pgadmin_password
-AIRFLOW_UID=50000
-AIRFLOW_FERNET_KEY=<generate with: python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())">
-```
+`.env` is gitignored and local to your machine. It holds the local Postgres, pgAdmin and Airflow settings, plus the AWS access keys and bucket name the local Streamlit dashboard uses to read the exported CSVs. See `.env.example` for every variable.
 
 ### 4. Start services
 ```bash
 make up
-# or
-docker compose up -d
 ```
 
-This starts PostgreSQL, Airflow (scheduler + webserver), and pgAdmin.
+This builds the Airflow image and starts PostgreSQL, Airflow (scheduler + webserver), and pgAdmin using `docker-compose.yml` plus the local overlay `docker-compose.local.yml`. Locally, DAG and `src/` changes are picked up live; dbt changes need `make up` again (dbt and its packages are baked into the image). Downloads land directly in the local master folder `data/raw/enrollment/`.
 
 ### 5. Access Airflow
 
-Navigate to `http://localhost:8080` — username `admin`, password `admin`.
+Navigate to `http://localhost:8080` — username `admin`, password `AIRFLOW_ADMIN_PASSWORD` from `.env` (default `admin`).
 
 ### 6. Trigger the pipeline
 
@@ -421,204 +381,92 @@ streamlit run app.py
 
 ### Makefile commands
 ```bash
-make up        # Start all services
-make down      # Stop all services
-make logs      # Tail Airflow logs
-make restart   # Restart services
+make up        # Build and start all local services
+make down      # Stop all local services
+make logs      # Tail logs
+make restart   # Restart local services
+make trigger month=2026-08   # Trigger the local Postgres pipeline
 ```
 
 ## Cloud Deployment (AWS)
 
-### Prerequisites
+The AWS run is driven entirely from your Mac. There is no SSH, no editing files on the server, and no clicking through the Airflow UI: after `tofu apply` the EC2 instance installs pinned tooling, clones this repository, writes its own `.env` from OpenTofu values, builds the image and starts Airflow (`infra/bootstrap.sh.tftpl`). Airflow Variables are passed in as environment variables.
 
-- AWS account with CLI configured
-- OpenTofu installed
-- EC2 key pair created in `us-east-1`
+### Prerequisites (one-time)
 
-### 1. Provision infrastructure
+- AWS CLI configured (`~/.aws/credentials`, admin/infra user), OpenTofu 1.12, `uv`
+- Your EC2 key's public half on disk (derive it from the private key with `ssh-keygen -y -f your-key.pem > your-key.pub`)
+- `infra/terraform.tfvars` created from `infra/terraform.tfvars.example`
+- The dashboard bucket adopted into the persistent stack: `make aws-persistent`
+
+### Monthly Run Checklist
+
+When new CMS data is published (typically mid-month):
+
+**1. Make sure the code you want to run is committed and pushed.** The EC2 instance clones `git_ref` (default `main`) from GitHub.
+
+**2. Run it:**
 ```bash
-cd infra
-cp terraform.tfvars.example terraform.tfvars
-# Fill in your values including key pair name and home IP CIDR
-tofu init && tofu apply
+make aws-monthly                 # runs the latest month CMS has published
+make aws-monthly MONTH=2026-08   # or name it explicitly
 ```
 
-Note the outputs — you will need the `ec2_public_ip` and `redshift_workgroup_endpoint`.
+This one command:
 
-### 2. Configure EC2
+1. **Preflight** (`make aws-preflight`, changes nothing): OpenTofu version, AWS credentials, `terraform.tfvars` (required keys, password rules, your public key), that your current IP matches `allowed_ssh_cidr`, that the persistent stack owns the dashboard bucket, that AWS is clean from the last run, that local code matches `origin/main`, and that `MONTH` is the latest CMS month and not already on the dashboard (`FORCE=1` to rerun a month)
+2. **Up**: `tofu apply` of the ephemeral stack
+3. **Wait**: polls Airflow until it is healthy and the DAG is loaded (bootstrap takes about 10 minutes)
+4. **Run**: triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log
+5. **Fetch**: copies the new raw parquet into the local master folder `data/raw/enrollment/YYYY-MM/` (files there are only ever added, never overwritten or deleted)
+6. **Down — always, even if a step above failed or you press Ctrl-C**: fetches any raw data not yet saved locally, runs `tofu destroy`, purges anything in the dashboard bucket except the two current CSVs, then **verifies** that nothing else exists: no EC2, EIP, volumes, key pair, VPC, security groups, Redshift workgroup/namespace/snapshots, IAM roles, other project buckets, or anything else tagged `Project=medicare-analytics`
 
-If you have previously connected to an EC2 instance at this IP address, clear the old host key first:
-```bash
-ssh-keygen -R <ec2_public_ip>
-```
+If the raw parquet cannot be saved locally, teardown stops before destroying the staging bucket and says so. Fix the problem and rerun `make aws-down`, or use `make aws-down DESTROY_ANYWAY=1`.
 
-SSH into the instance:
-```bash
-ssh -i ~/.ssh/your-key.pem ec2-user@<ec2_public_ip>
-```
-
-Clone the repository:
-```bash
-git clone https://github.com/rdanielsstat/medicare-analytics.git
-cd medicare-analytics
-git remote set-url --push origin no_push
-```
-
-Create your environment file from the template and fill in the values. For the Redshift connection dbt uses, set `REDSHIFT_HOST` (the workgroup endpoint hostname from `tofu output`), `REDSHIFT_ADMIN_USER`, and `REDSHIFT_ADMIN_PASSWORD`:
-```bash
-cp .env.example .env
-vi .env
-```
-
-Generate a Fernet key for `AIRFLOW_FERNET_KEY`:
-```bash
-python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
-
-Get the Redshift endpoint hostname for `REDSHIFT_HOST`:
-```bash
-# from your local machine, in infra/
-tofu output -json redshift_workgroup_endpoint | jq -r '.[0].address'
-```
-
-Run the setup script, which creates the mounted directories, sets ownership to Airflow's container user (UID 50000) on the writable output dirs only, and starts the stack:
-```bash
-./setup.sh
-```
-
-> **Note on directory ownership:** `setup.sh` chowns only the container-writable output dirs (`logs`, `data`, `medicare_dbt/logs`, `medicare_dbt/target`) to `50000:0`. It deliberately does **not** chown the whole `medicare_dbt` tree — doing so makes the git-tracked source files owned by UID 50000, which then blocks `git pull` from overwriting them.
-
-Airflow authenticates to Redshift (Data API) and S3 automatically via the EC2 IAM instance profile — no AWS access keys are needed in `.env`. The `REDSHIFT_ADMIN_*` values are used only by dbt for its SQL connection to the private workgroup.
-
-### 3. Set Airflow variables
-
-![Airflow UI](docs/images/airflow_dashboard.png)
-
-In the Airflow UI (`http://<ec2-ip>:8080`), navigate to **Admin → Variables** and create the following:
-
-| Key                  | Value                                                                | Notes               |
-|----------------------|----------------------------------------------------------------------|---------------------|
-| `S3_BUCKET`          | `medicare-analytics-raw-rdaniels`                                    | Your S3 bucket name |
-| `REDSHIFT_IAM_ROLE`  | `arn:aws:iam::<account-id>:role/medicare-analytics-redshift-s3-role` | From `tofu output`  |
-| `REDSHIFT_WORKGROUP` | `medicare-analytics-workgroup`                                       | Default, can omit   |
-| `REDSHIFT_DATABASE`  | `medicare_db`                                                        | Default, can omit   |
-| `AWS_REGION`         | `us-east-1`                                                          | Default, can omit   |
-
-`S3_BUCKET` and `REDSHIFT_IAM_ROLE` are required — the others have defaults defined in the DAG code.
-
-### 4. Trigger the pipeline
-
-Trigger `medicare_enrollment_pipeline_redshift` with `{"release_month": "2025-12"}`, then trigger `medicare_dashboard_export`.
-
-![Airflow Redshift](docs/images/airflow_redshift.png)
-![Airflow Export](docs/images/airflow_export.png)
-
-### 5. Tearing down between runs
-
-When the pipeline run is complete, destroy the EC2 and Redshift resources to avoid ongoing charges. The S3 bucket, VPC, and IAM roles are inexpensive to leave running.
-
-Shut down Docker cleanly before destroying infrastructure:
-```bash
-docker compose down
-exit
-```
-
-Then from your local machine in the `infra/` directory:
-```bash
-tofu destroy -target=aws_instance.airflow -target=aws_eip.airflow
-```
-
-Redshift can be removed via the AWS console under **Redshift Serverless → Namespaces**. All Tofu configuration remains intact and `tofu apply` will fully reprovision everything next run.
-
-Remove raw staging files from S3 — the export CSVs used by the dashboard are preserved:
-```bash
-aws s3 rm s3:///enrollment/ --recursive
-```
-
-## Monthly Run Checklist
-
-When new CMS data is published (typically mid-month), follow this sequence:
-
-**1. Provision infrastructure**
-```bash
-cd infra
-tofu apply
-```
-
-Note the `ec2_public_ip` from the outputs.
-
-**2. Configure the EC2 instance**
-```bash
-ssh-keygen -R <ec2_public_ip>
-ssh -i ~/.ssh/your-key.pem ec2-user@<ec2_public_ip>
-git clone https://github.com/rdanielsstat/medicare-analytics.git
-cd medicare-analytics
-```
-
-**3. Create environment file**
-
-Generate a Fernet key for `AIRFLOW_FERNET_KEY`:
-```bash
-python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-```
-
-Copy `.env.example` to `.env` and fill in all values, including a generated fernet key, `REDSHIFT_HOST` (workgroup endpoint), `REDSHIFT_ADMIN_USER`, and `REDSHIFT_ADMIN_PASSWORD`.
-
-**4. Set permissions and start services**
-```bash
-bash setup.sh
-```
-`setup.sh` creates the mounted directories, chowns the writable output dirs to `50000:0`, and starts the stack. Docker, Compose, and buildx are already installed by the EC2 `user_data` bootstrap.
-
-**5. Set Airflow Variables**
-
-In the Airflow UI (`http://<ec2_public_ip>:8080`) under **Admin → Variables**, set `S3_BUCKET` and `REDSHIFT_IAM_ROLE` (see Cloud Deployment Step 3 for full table).
-
-**6. Run the pipeline**
-
-Trigger `medicare_enrollment_pipeline_redshift` with `{"release_month": "YYYY-MM"}`, then trigger `medicare_dashboard_export`. Redshift permissions are applied automatically by the dbt `on-run-start` hook during the `run_dbt_transforms` task — no manual grant SQL is needed on a fresh workgroup.
-
-**7. Run dbt tests against Redshift**
-```bash
-docker compose exec airflow-scheduler bash -c "cd /opt/airflow/dbt/medicare_dbt && dbt test --profiles-dir /opt/airflow/dbt/profiles --target prod --log-path /tmp/dbt_logs"
-```
-
-**8. Verify the dashboard**
-
-Confirm the dashboard at https://medicare-analytics.streamlit.app/ reflects the new data.
+**3. Verify the dashboard** at https://medicare-analytics.streamlit.app/ shows the new month.
 
 ![Streamlit 1](docs/images/streamlit_dashboard1.png)
 ![Streamlit 2](docs/images/streamlit_dashboard2.png)
 ![Streamlit 3](docs/images/streamlit_dashboard3.png)
 
-**9. Tear down**
+### Individual steps
+
+Each step can be run on its own, for debugging:
+
 ```bash
-docker compose down
-exit
-tofu destroy -target=aws_instance.airflow -target=aws_eip.airflow
-aws s3 rm s3:///enrollment/ --recursive
+make aws-preflight [MONTH=YYYY-MM]
+make aws-up
+make aws-wait
+make aws-run MONTH=YYYY-MM
+make aws-fetch
+make aws-down          # always safe to run; ends with verification
+make aws-verify        # confirm AWS holds only the dashboard bucket + 2 CSVs
 ```
+
+While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -chdir=infra output airflow_ui_url`), user `admin`, password `airflow_admin_password` from `terraform.tfvars`. Your IP must match `allowed_ssh_cidr`.
+
+![Airflow Redshift](docs/images/airflow_redshift.png)
+
+### Troubleshooting
+
+- **Bootstrap did not finish**: `make aws-wait` prints the instance's console output. The full log is `/var/log/medicare-bootstrap.log` on the instance (`ssh -i <your key> ec2-user@<ec2_public_ip>`).
+- **A task failed**: `make aws-run` prints the failed task's log; the UI has the rest. Fix, commit, push, then `make aws-down` and start again — the environment is never patched in place.
+- **Forgot to tear down / laptop closed mid-run**: `make aws-down`. As a backstop the EC2 instance terminates itself after `max_instance_hours` (default 8).
 
 ## Environment Variable Handling
 
-Secrets are never committed to git. The pattern used throughout:
-
-- `.env.example` — single committed template with placeholder values, covering both local and AWS variables
-- `.env` — gitignored, created manually on each machine
-- `infra/terraform.tfvars` — gitignored, created manually
-- Streamlit secrets — configured via Streamlit Community Cloud UI
+- `.env` — gitignored, local to your Mac. Holds local Postgres/pgAdmin/Airflow settings and the AWS keys the local Streamlit dashboard uses. Keys in this file are fine; it is never committed (CI fails if it is) and never copied to AWS.
+- `.env.example` — committed template for the local `.env`
+- `infra/terraform.tfvars` — gitignored. Holds the Redshift admin password and Airflow admin password for the AWS run. OpenTofu renders the EC2 instance's own `.env` from these values at boot; Postgres, Fernet and webserver secrets for the instance are generated on the instance.
+- OpenTofu state (`*.tfstate*`) — gitignored, local only. CI fails if any state file is ever tracked.
+- Streamlit secrets — configured in the Streamlit Community Cloud UI
 
 ### AWS Credential Contexts
 
-This project uses three separate AWS credential contexts that must not be mixed:
-
 | Context                   | Credential Source                    | User                                          |
 |---------------------------|--------------------------------------|-----------------------------------------------|
-| OpenTofu (infrastructure) | `~/.aws/credentials` default profile | IAM admin/infra user                          |
-| Streamlit dashboard       | `.streamlit/secrets.toml`            | `streamlit-dashboard` IAM user (S3 read-only) |
+| OpenTofu and `make aws-*` | `~/.aws/credentials` default profile | IAM admin/infra user                          |
+| Streamlit dashboard       | `.streamlit/secrets.toml` (cloud) or `.env` (local) | `streamlit-dashboard` IAM user (S3 read-only) |
 | Airflow on EC2            | EC2 instance profile (automatic)     | IAM role via instance metadata                |
-
-The `.env` file should not contain `AWS_ACCESS_KEY_ID` or `AWS_SECRET_ACCESS_KEY`. Tofu reads from `~/.aws/credentials` and the EC2 containers authenticate automatically via the attached IAM instance profile.
 
 ## Notebooks
 
@@ -630,7 +478,7 @@ Exploratory notebooks are in `notebooks/`:
 
 ## Logging
 
-Airflow task logs are written to `logs/` (gitignored, mounted as a Docker volume). Each task run produces a structured log file at:
+Locally, Airflow task logs are written to `logs/` (gitignored, bind-mounted by `docker-compose.local.yml`); on EC2 they live in the `airflow_logs` Docker volume and are readable in the Airflow UI or via `make aws-run` on failure. Each task run produces a structured log file at:
 ```
 logs/dag_id=<dag>/run_id=<run>/task_id=<task>/attempt=<n>.log
 ```

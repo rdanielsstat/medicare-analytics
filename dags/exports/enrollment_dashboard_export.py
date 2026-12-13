@@ -64,7 +64,9 @@ def export_marts_to_s3(**context) -> None:
 
     workgroup = get_var("REDSHIFT_WORKGROUP", "medicare-analytics-workgroup")
     region = get_var("AWS_REGION", "us-east-1")
-    bucket = get_var("S3_BUCKET", "medicare-analytics-raw-rdaniels")
+    bucket = get_var("S3_DASHBOARD_BUCKET")
+    if not bucket:
+        raise ValueError("Airflow Variable S3_DASHBOARD_BUCKET is not set (env var AIRFLOW_VAR_S3_DASHBOARD_BUCKET).")
 
     redshift = boto3.client("redshift-data", region_name=region)
     s3 = boto3.client("s3", region_name=region)
@@ -92,7 +94,7 @@ with DAG(
     dag_id="medicare_dashboard_export",
     description="Export Medicare mart tables from Redshift to S3 for dashboard consumption",
     start_date=datetime(2025, 1, 1),
-    schedule_interval="0 6 * * *",  # daily at 6am UTC, after main pipeline
+    schedule=None,  # triggered by the export_dashboard task of medicare_enrollment_pipeline_redshift
     catchup=False,
     default_args={
         "retries": 1,

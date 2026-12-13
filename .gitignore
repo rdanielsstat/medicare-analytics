@@ -15,6 +15,7 @@ __pycache__/
 logs/
 
 # dbt
+medicare_dbt/dbt_packages/
 medicare_dbt/target/
 medicare_dbt/logs/
 medicare_dbt/package-lock.yml
@@ -32,17 +33,15 @@ medicare_dbt/package-lock.yml
 data/
 
 # OpenTofu / Terraform
+# State and variable files hold secrets: never track them, anywhere.
+# (.terraform.lock.hcl IS committed: it pins provider versions.)
+# CI fails if any of these are ever tracked (.github/workflows/ci.yml).
 .terraform/
-terraform.tfvars
-infra/terraform.tfvars
-infra/terraform.tfstate
-infra/terraform.tfstate.backup
-terraform.tfstate.1781109840.backup
 *.tfstate
-*.tfstate.backup
-.terraform/
-.terraform.lock.hcl
-
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
 
 # Project-specific
 scratch
@@ -51,5 +50,6 @@ archive/
 
 .env
 *.pem
+*.key
 
 *.backup

@@ -1,5 +1,35 @@
-FROM apache/airflow:2.9.0
+# -----------------------------------------------------------------------------
+# Airflow image with the pipeline code and dbt baked in.
+#
+# Code is COPY'd into the image rather than bind-mounted, so containers never
+# write into the git checkout. That ends the chown/permission fights: the repo
+# on the host stays owned by its user, and everything the containers write
+# (logs, downloads, dbt target/) lives inside the image or in named volumes.
+# -----------------------------------------------------------------------------
+
+# Pinned: Airflow and Python version. Bump deliberately.
+FROM apache/airflow:2.9.0-python3.12
+
+# dbt gets its own virtualenv so its dependencies can never clash with
+# Airflow's. Only the `dbt` command is exposed on PATH.
 USER root
-RUN apt-get update && apt-get install -y libpq-dev gcc && rm -rf /var/lib/apt/lists/*
+RUN python -m venv /opt/dbt-venv && chown -R airflow:root /opt/dbt-venv
 USER airflow
-RUN pip install --no-cache-dir dbt-core==1.8.1 dbt-postgres==1.8.1 dbt-redshift==1.8.1
+COPY --chown=airflow:root requirements-dbt.txt /tmp/requirements-dbt.txt
+RUN /opt/dbt-venv/bin/pip install --no-cache-dir -r /tmp/requirements-dbt.txt \
+ && mkdir -p /home/airflow/.local/bin \
+ && ln -s /opt/dbt-venv/bin/dbt /home/airflow/.local/bin/dbt \
+ && dbt --version
+
+# Pipeline code
+COPY --chown=airflow:root dags /opt/airflow/dags
+COPY --chown=airflow:root src /opt/airflow/src
+COPY --chown=airflow:root dbt_profiles /opt/airflow/dbt/profiles
+COPY --chown=airflow:root medicare_dbt /opt/airflow/dbt/medicare_dbt
+
+# dbt packages are installed at build time, never during a run
+RUN cd /opt/airflow/dbt/medicare_dbt && dbt deps
+
+# Pre-create the download dir so the named volume mounted over
+# /opt/airflow/data inherits airflow ownership on first use
+RUN mkdir -p /opt/airflow/data/raw/enrollment

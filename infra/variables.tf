@@ -19,9 +19,10 @@ variable "project" {
 # -------------------------
 # S3
 # -------------------------
-variable "s3_raw_bucket_name" {
-  description = "Name of the S3 bucket for raw data lake storage"
+variable "dashboard_bucket_name" {
+  description = "Persistent bucket the dashboard reads (managed in ./persistent)"
   type        = string
+  default     = "medicare-analytics-raw-rdaniels"
 }
 
 # -------------------------
@@ -33,7 +34,7 @@ variable "redshift_admin_username" {
 }
 
 variable "redshift_admin_password" {
-  description = "Redshift Serverless admin password"
+  description = "Redshift admin password: 8-64 chars, upper, lower, digit; no ' \" \\ / @ or spaces"
   type        = string
   sensitive   = true
 }
@@ -45,26 +46,70 @@ variable "redshift_database_name" {
 }
 
 variable "redshift_base_capacity" {
-  description = "Base RPU capacity for Redshift Serverless (32 minimum)"
+  description = "Base RPU capacity for Redshift Serverless"
   type        = number
   default     = 32
 }
 
 # -------------------------
-# EC2
+# EC2 / Airflow
 # -------------------------
 variable "ec2_instance_type" {
   description = "EC2 instance type for Airflow"
   type        = string
-  default     = "t3.medium"
+  default     = "t3.large"
 }
 
-variable "ec2_key_pair_name" {
-  description = "Name of the EC2 key pair for SSH access"
+# Pinned on purpose: a moving "latest" AMI is one less thing that changes
+# between runs. Bump deliberately: `make aws-latest-ami` prints the newest one.
+variable "ec2_ami_id" {
+  description = "Amazon Linux 2023 x86_64 AMI (us-east-1)"
+  type        = string
+  default     = "ami-0f293769d5acd59b0" # al2023-ami-2023.12.20261211.0-kernel-6.1-x86_64
+}
+
+variable "ssh_public_key_path" {
+  description = "Path to the public key for the EC2 key pair (e.g. ~/.ssh/medicare-analytics-dev.pub)"
   type        = string
 }
 
 variable "allowed_ssh_cidr" {
-  description = "Your IP address in CIDR notation for SSH access (e.g. 1.2.3.4/32)"
+  description = "Your IP in CIDR notation, allowed to reach SSH and the Airflow UI/API (e.g. 1.2.3.4/32)"
   type        = string
+}
+
+variable "airflow_admin_password" {
+  description = "Password for the Airflow 'admin' user (UI and REST API); no single quotes"
+  type        = string
+  sensitive   = true
+}
+
+variable "git_repo_url" {
+  description = "Repository the EC2 instance clones at boot"
+  type        = string
+  default     = "https://github.com/rdanielsstat/medicare-analytics.git"
+}
+
+variable "git_ref" {
+  description = "Branch or tag the EC2 instance checks out. Must be pushed before apply."
+  type        = string
+  default     = "main"
+}
+
+variable "max_instance_hours" {
+  description = "Safety net: the instance terminates itself after this many hours"
+  type        = number
+  default     = 8
+}
+
+# Pinned tool versions installed at boot (compose v5.7.1 was current for the
+# last successful run on 2026-11-14; buildx v0.20.0 likewise)
+variable "docker_compose_version" {
+  type    = string
+  default = "v5.7.1"
+}
+
+variable "docker_buildx_version" {
+  type    = string
+  default = "v0.20.0"
 }

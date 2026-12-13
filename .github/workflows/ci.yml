@@ -5,6 +5,19 @@ on:
   pull_request:
 
 jobs:
+  secrets-guard:
+    name: No state, tfvars, .env or keys tracked
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fail if sensitive files are tracked
+        run: |
+          bad=$(git ls-files | grep -E '(\.tfstate($|\.)|\.tfvars$|(^|/)\.env$|\.pem$|\.key$|tfstate\.lock\.info$)' || true)
+          if [ -n "$bad" ]; then
+            echo "These files must never be committed:"; echo "$bad"; exit 1
+          fi
+
   lint:
     name: Lint Python
     runs-on: ubuntu-latest
@@ -27,6 +40,9 @@ jobs:
 
       - name: Lint dashboards
         run: flake8 dashboards/ --max-line-length=120 --ignore=E501,W503
+
+      - name: Lint scripts
+        run: flake8 scripts/ --max-line-length=120 --ignore=E501,W503
 
   dbt:
     name: Validate dbt
@@ -63,8 +79,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install dbt
-        run: pip install "dbt-core==1.8.1" "dbt-postgres==1.8.1" "dbt-redshift==1.8.1"
+      - name: Install dbt (same pinned set as the Airflow image)
+        run: pip install -r requirements-dbt.txt
 
       - name: Create dbt profiles
         run: |
