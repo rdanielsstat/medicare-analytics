@@ -1,7 +1,8 @@
 # Direct dbt requirements. Pinned full set: requirements-dbt.txt
 # Regenerate (Linux/x86_64, Python 3.12 = the Airflow image):
 #   uv pip compile requirements-dbt.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 -o requirements-dbt.txt
-# Stay on dbt 1.8.x until a deliberate upgrade; patch releases only.
-dbt-core~=1.8.0
-dbt-postgres~=1.8.0
-dbt-redshift~=1.8.0
+# Minor versions are fixed here; the lock file pins every patch version.
+dbt-core~=1.12.0
+dbt-postgres~=1.11.0
+dbt-redshift~=1.11.0
+psycopg2-binary

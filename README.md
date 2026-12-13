@@ -1,12 +1,22 @@
 # Medicare Enrollment Analytics Pipeline
 
-![Airflow](https://img.shields.io/badge/Airflow-017CEE?logo=apacheairflow&logoColor=white)
-![dbt](https://img.shields.io/badge/dbt-FF694B?logo=dbt&logoColor=white)
-![AWS](https://img.shields.io/badge/AWS-232F3E?logo=amazonaws&logoColor=white)
-![OpenTofu](https://img.shields.io/badge/OpenTofu-FFDA00?logo=opentofu&logoColor=black)
-![Streamlit](https://img.shields.io/badge/Streamlit-FF4B4B?logo=streamlit&logoColor=white)
+[![CI](https://github.com/rdanielsstat/medicare-analytics/actions/workflows/ci.yml/badge.svg)](https://github.com/rdanielsstat/medicare-analytics/actions/workflows/ci.yml)
+[![Streamlit App](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://medicare-analytics.streamlit.app/)
+[![dbt docs](https://img.shields.io/badge/dbt_docs-live-FF694B?logo=dbt&logoColor=white)](https://rdanielsstat.github.io/medicare-analytics/)
 
-An end-to-end batch data pipeline that ingests, transforms, and visualizes U.S. Medicare enrollment data published monthly by the Centers for Medicare & Medicaid Services (CMS). The pipeline processes enrollment figures for over 65 million beneficiaries across all U.S. states and counties, loading them into a cloud data warehouse and surfacing trends through an interactive dashboard.
+![Python](https://img.shields.io/badge/Python-3.12-3776AB?logo=python&logoColor=white)
+![Airflow](https://img.shields.io/badge/Airflow-2.9-017CEE?logo=apacheairflow&logoColor=white)
+![dbt](https://img.shields.io/badge/dbt-1.12-FF694B?logo=dbt&logoColor=white)
+![Amazon Redshift](https://img.shields.io/badge/Redshift-Serverless-8C4FFF?logo=amazonredshift&logoColor=white)
+![Amazon S3](https://img.shields.io/badge/Amazon_S3-569A31?logo=amazons3&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17-4169E1?logo=postgresql&logoColor=white)
+![OpenTofu](https://img.shields.io/badge/OpenTofu-1.12-FFDA00?logo=opentofu&logoColor=black)
+![Docker](https://img.shields.io/badge/Docker-2496ED?logo=docker&logoColor=white)
+![Streamlit](https://img.shields.io/badge/Streamlit-1.68-FF4B4B?logo=streamlit&logoColor=white)
+![uv](https://img.shields.io/badge/uv-DE5FE9?logo=uv&logoColor=white)
+![Ruff](https://img.shields.io/badge/Ruff-D7FF64?logo=ruff&logoColor=black)
+
+An end-to-end batch pipeline for the U.S. Medicare enrollment data that the Centers for Medicare & Medicaid Services (CMS) publishes every month. It downloads enrollment counts for more than 70 million beneficiaries at the national, state and county level, loads them into a cloud data warehouse, models them with dbt, and publishes the results to an interactive dashboard.
 
 Live dashboard: [Medicare Enrollment Dashboard](https://medicare-analytics.streamlit.app/)
 
@@ -16,423 +26,449 @@ Pipeline last run: December 13, 2026 (data through August 2026)
 
 ## Overview
 
-![Infographic](docs/images/notebooklm_infographic.png)
+![Infographic](docs/images/gemini_notebook_infographic.png)
 
-Medicare enrollment data is published monthly by CMS and covers all 50 states at the national, state, and county level, broken down by plan type, age, sex, and demographic group. Tracking this data over time reveals trends in Medicare Advantage adoption, demographic shifts, and geographic variation in coverage — but the raw CMS files require significant cleaning and transformation before they are analytically useful.
+CMS publishes [Medicare Monthly Enrollment](https://data.cms.gov/summary-statistics-on-beneficiary-enrollment/medicare-and-medicaid-reports/medicare-monthly-enrollment) counts for the nation, every state and territory, and every county, broken down by coverage type, age, sex, race and ethnicity, dual eligibility and Part D enrollment. Followed over time, the data shows how fast Medicare Advantage is growing and how coverage differs from state to state. The raw file needs cleaning and reshaping before it is useful for that kind of analysis.
 
-This project builds a production-style pipeline that automates that process end-to-end: ingesting raw parquet files from the CMS API, staging them in Amazon S3, loading into Amazon Redshift Serverless, transforming with dbt into analytics-ready mart tables, and exporting results to S3 for dashboard consumption. The entire cloud infrastructure is defined as code using OpenTofu (open-source Terraform).
+This project automates that work. Airflow downloads the data from the CMS API as parquet, stages it in Amazon S3 and loads it into Amazon Redshift Serverless. dbt turns the raw table into two mart tables, and Airflow exports them as CSV files to S3, where the Streamlit dashboard reads them. All of the cloud infrastructure is defined in OpenTofu, the open-source fork of Terraform.
 
-The Redshift Serverless workgroup is provisioned as **VPC-private** (`publicly_accessible = false`). All warehouse access happens from within the VPC — the Airflow EC2 instance connects over the private endpoint — so the warehouse is never exposed to the public internet.
+The Redshift Serverless workgroup is private to its VPC (`publicly_accessible = false`). The Airflow EC2 instance connects to it over the private endpoint, and the warehouse is never reachable from the internet.
 
-The AWS environment is **ephemeral by design**: every monthly run builds it from scratch with one command and destroys it afterwards. The only AWS resource that outlives a run is the S3 bucket holding the two CSVs the dashboard reads. Teardown is automatic, verified, and happens even when a run fails.
+The AWS environment is ephemeral. Each monthly run builds it from scratch with one command and destroys it afterwards. The only AWS resource that outlives a run is the S3 bucket holding the two CSV files the dashboard reads. Teardown is automatic and verified, and it runs even when the pipeline fails.
 
 ## Architecture
 
-### Cloud Pipeline (AWS)
+### Cloud pipeline (AWS)
+
 ```mermaid
 flowchart LR
-    A([CMS Public API]) --> B
+    A([CMS public API]) --> B
 
     subgraph DAG1 ["DAG: medicare_enrollment_pipeline_redshift"]
-        subgraph EC2 ["Apache Airflow (EC2)"]
-            B[Download & validate]
+        subgraph EC2 ["Apache Airflow (Docker on EC2)"]
+            B[Download and validate]
             B --> C[Upload to S3 staging]
-            C --> D[COPY to Redshift]
+            C --> D[COPY into Redshift]
             D --> E
 
-            subgraph dbt ["dbt transformations"]
-                E[stg_medicare_enrollment]
-                E --> F[mart_enrollment_national\nmart_enrollment_by_state]
+            subgraph dbt ["dbt"]
+                E[stg_cms__monthly_enrollment]
+                E --> F[mart_enrollment_national<br/>mart_enrollment_by_state]
+                F --> T[dbt test]
             end
+            T --> V[Validate mart]
         end
     end
 
     subgraph DAG2 ["DAG: medicare_dashboard_export (triggered by DAG1)"]
-        K[Query Redshift\nExport to S3]
+        K[Query Redshift<br/>export CSVs to S3]
     end
 
-    G[(S3 staging bucket\nRaw Parquet, ephemeral)]
-    L[(Local master copy\ndata/raw/enrollment)]
-    H[(Redshift Serverless\nmedicare_monthly_enrollment)]
-    I[(S3 dashboard bucket\n2 CSV exports, persistent)]
+    G[(S3 staging bucket<br/>raw parquet, ephemeral)]
+    L[(Local master copy<br/>data/raw/enrollment)]
+    H[(Redshift Serverless<br/>VPC-private)]
+    I[(S3 dashboard bucket<br/>2 CSV files, persistent)]
 
     C --> G
     G -. fetched before teardown .-> L
     D --> H
     F --> H
+    V --> K
     H --> K
     K --> I
-    I --> J([Streamlit Dashboard\nCommunity Cloud])
+    I --> J([Streamlit dashboard<br/>Community Cloud])
 ```
 
-### Local Development Pipeline
+### Local pipeline
+
 ```mermaid
 flowchart LR
-    A([CMS Public API]) --> B
+    A([CMS public API]) --> B
 
     subgraph DAG1 ["DAG: medicare_enrollment_pipeline_postgres"]
         subgraph Docker ["Apache Airflow (Docker)"]
-            B[Download & validate]
-            B --> C[Load to PostgreSQL]
+            B[Download and validate]
+            B --> C[Load into PostgreSQL]
             C --> D
 
-            subgraph dbt ["dbt transformations"]
-                D[stg_medicare_enrollment]
-                D --> E[mart_enrollment_national\nmart_enrollment_by_state]
+            subgraph dbt ["dbt"]
+                D[stg_cms__monthly_enrollment]
+                D --> E[mart_enrollment_national<br/>mart_enrollment_by_state]
+                E --> T[dbt test]
             end
+            T --> V[Validate mart]
         end
     end
 
-    F[(PostgreSQL\nmedicare_monthly_enrollment)]
-    G[(dbt_medicare schema\nmart tables)]
+    L[(Local master copy<br/>data/raw/enrollment)]
+    F[(PostgreSQL<br/>public.medicare_monthly_enrollment)]
+    G[(PostgreSQL<br/>dbt_medicare schema)]
 
+    B --> L
     C --> F
     E --> G
-    G --> H([Streamlit\nlocal])
+    G --> H([Streamlit<br/>local])
 ```
 
 ## Dataset
 
-**Source:** Centers for Medicare & Medicaid Services (CMS) — Monthly Enrollment by Contract/Plan/State/County
-**Coverage:** January 2013 through present (monthly updates)
-**Volume:** ~557,000 rows per monthly snapshot across all geographic levels
-**Geographic levels:** National, State, County
-**Key metrics per record:**
-- Total beneficiaries
-- Original Medicare vs. Medicare Advantage enrollment
-- Aged vs. disabled beneficiaries
-- Enrollment by sex
-- FIPS codes and state/county identifiers
+**Source:** Centers for Medicare & Medicaid Services, [Medicare Monthly Enrollment](https://data.cms.gov/summary-statistics-on-beneficiary-enrollment/medicare-and-medicaid-reports/medicare-monthly-enrollment)
 
-The data dictionary is included at `docs/Medicare Monthly Enrollment Data Dictionary.pdf`.
+**Documentation:** [data dictionary](https://data.cms.gov/resources/medicare-monthly-enrollment-data-dictionary) and [methodology](https://data.cms.gov/resources/medicare-monthly-enrollment-methodology)
+
+**Coverage:** January 2013 to the most recent month, updated monthly
+
+**Volume:** about 590,000 rows and 60 columns per release
+
+**Geographic levels:** National, State (the 50 states, DC and the territories) and County
+
+**Key metrics per row:**
+
+- Total beneficiaries
+- Original Medicare and Medicare Advantage enrollment
+- Aged and disabled beneficiaries, and age bands
+- Sex, and race and ethnicity
+- Dual eligibility (Medicare and Medicaid)
+- Part D, standalone prescription drug plan and low-income subsidy enrollment
+- State and county names, and FIPS codes
+
+Each year also has a row with `MONTH = 'Year'`. Those rows hold person-year counts (months of enrollment divided by 12), not counts for a single month, so the marts leave them out. CMS suppresses counts from 1 to 10 for privacy, and they load as nulls.
+
+The full column definitions are in the dbt source documentation (`medicare_dbt/models/staging/_cms__sources.yml`, published with the [dbt docs](https://rdanielsstat.github.io/medicare-analytics/)). A copy of the CMS data dictionary from December 2025 is in `docs/Medicare Monthly Enrollment Data Dictionary.pdf`.
 
 ## Tech Stack
 
-| Layer              | Local                         | Cloud                      |
-|--------------------|-------------------------------|----------------------------|
-| Orchestration      | Apache Airflow 2.9.0 (Docker) | Apache Airflow 2.9.0 (Docker on EC2) |
-| Data Lake          | Local folder                  | Amazon S3                  |
-| Data Warehouse     | PostgreSQL 17 (Docker)        | Amazon Redshift Serverless |
-| Transformations    | dbt-postgres 1.8 (pinned)     | dbt-redshift 1.8 (pinned)  |
-| Infrastructure     | Docker Compose                | OpenTofu (IaC)             |
-| Dashboard          | Streamlit (local)             | Streamlit Community Cloud  |
-| Package Management | uv                            | uv                         |
-| CI                 | GitHub Actions                | GitHub Actions             |
+| Layer              | Local                                   | Cloud                                   |
+|--------------------|-----------------------------------------|-----------------------------------------|
+| Orchestration      | Apache Airflow 2.9.0 (Docker)           | Apache Airflow 2.9.0 (Docker on EC2)    |
+| Data lake          | Local folder                            | Amazon S3                               |
+| Data warehouse     | PostgreSQL 17 (Docker)                  | Amazon Redshift Serverless              |
+| Transformations    | dbt-core 1.12, dbt-postgres 1.11        | dbt-core 1.12, dbt-redshift 1.11        |
+| Infrastructure     | Docker Compose                          | OpenTofu 1.12                           |
+| Dashboard          | Streamlit 1.68                          | Streamlit Community Cloud               |
+| Language           | Python 3.12                             | Python 3.12                             |
+| Package management | uv                                      | uv, pip (dbt in the Airflow image)      |
+| CI                 | GitHub Actions (Ruff, dbt on Postgres)  | GitHub Actions                          |
 
 ## Project Structure
 
 ```
 medicare-analytics/
-├── .github/workflows/ci.yml                 # Secrets guard, lint, dbt validation
+├── .github/
+│   ├── fixtures/                                     # Sample source rows that CI loads before dbt build
+│   └── workflows/ci.yml                              # Secrets guard, Ruff, dbt build on Postgres
 ├── dags/
 │   ├── pipelines/
-│   │   ├── medicare_enrollment_pipeline_postgres.py   # Local pipeline DAG
-│   │   └── medicare_enrollment_pipeline_redshift.py   # AWS pipeline DAG
+│   │   ├── medicare_enrollment_pipeline_postgres.py  # Local pipeline DAG
+│   │   └── medicare_enrollment_pipeline_redshift.py  # AWS pipeline DAG
 │   └── exports/
-│       └── enrollment_dashboard_export.py             # Export marts to S3 (triggered by the AWS DAG)
-├── dashboards/app.py                        # Streamlit dashboard
-├── data/raw/enrollment/                     # Local master copy of the raw data (gitignored)
-├── dbt_profiles/profiles.yml                # dbt connection profiles
-├── docs/                                    # dbt docs site (GitHub Pages), data dictionary, images
-├── infra/                                   # OpenTofu: EPHEMERAL stack, destroyed after every run
-│   ├── bootstrap.sh.tftpl                   # EC2 first-boot script (installs, clones, starts Airflow)
-│   ├── ec2.tf  iam.tf  keypair.tf  main.tf  outputs.tf  redshift.tf  staging.tf  variables.tf  vpc.tf
-│   ├── terraform.tfvars.example
-│   └── persistent/                          # OpenTofu: PERSISTENT stack, the dashboard bucket only
+│       └── enrollment_dashboard_export.py            # Exports the marts to S3 (triggered by the AWS DAG)
+├── dashboards/app.py                                 # Streamlit dashboard
+├── data/raw/enrollment/                              # Local master copy of the raw data (gitignored)
+├── dbt_profiles/profiles.yml                         # dbt targets: dev (Postgres), prod (Redshift)
+├── docs/                                             # dbt docs site (GitHub Pages), data dictionary, images
+├── infra/                                            # OpenTofu: ephemeral stack, destroyed after every run
+│   ├── bootstrap.sh.tftpl                            # EC2 first-boot script (installs, clones, starts Airflow)
+│   ├── ec2.tf, iam.tf, keypair.tf, main.tf, outputs.tf, redshift.tf, staging.tf, variables.tf, vpc.tf
+│   ├── terraform.tfvars.example                      # Template for terraform.tfvars (gitignored)
+│   └── persistent/                                   # OpenTofu: persistent stack, the dashboard bucket only
 │       ├── main.tf
 │       └── s3.tf
-├── medicare_dbt/                            # dbt project (staging + marts, grants macro)
-├── notebooks/                               # Exploration notebooks
-├── scripts/monthly.py                       # Monthly AWS run: preflight, up, run, fetch, down, verify
+├── logs/                                             # Airflow task logs and aws-runs/ (gitignored)
+├── medicare_dbt/                                     # dbt project
+│   ├── macros/                                       # pct, month_number, grant_pipeline_permissions
+│   ├── models/
+│   │   ├── staging/                                  # Source definition and stg_cms__monthly_enrollment
+│   │   └── marts/                                    # mart_enrollment_national, mart_enrollment_by_state
+│   ├── tests/                                        # Singular test: rates keep their decimals
+│   ├── dbt_project.yml
+│   ├── packages.yml, package-lock.yml                # dbt_utils, pinned
+│   └── README.md
+├── notebooks/                                        # Exploration and warehouse queries
+├── scripts/monthly.py                                # Monthly AWS run: preflight, up, run, fetch, down, verify
 ├── src/
-│   ├── db/init/01_create_airflow_db.sh      # Creates the Airflow metadata DB on first Postgres start
-│   ├── ingestion/medicare_enrollment.py     # CMS API client (standalone)
-│   └── loaders/                             # postgres.py, redshift.py, s3.py
-├── .dockerignore                            # Build context allowlist
-├── .env.example                             # Local development settings
-├── docker-compose.yml                       # Base stack (what runs on EC2)
-├── docker-compose.local.yml                 # Local overlay: pgAdmin, live code mounts, local data folder
-├── Dockerfile.airflow                       # Airflow image with code + pinned dbt baked in
-├── requirements-dbt.in / requirements-dbt.txt   # dbt version pins / full lock
-├── Makefile
-└── pyproject.toml
+│   ├── db/init/01_create_airflow_db.sh               # Creates the Airflow metadata database on first start
+│   └── ingestion/cms_enrollment.py                   # CMS download, validation and table DDL, shared by both DAGs
+├── .dockerignore                                     # Keeps the image build context small
+├── .env.example                                      # Template for the local .env
+├── docker-compose.yml                                # Base stack (what runs on EC2)
+├── docker-compose.local.yml                          # Local overlay: pgAdmin, live code mounts, local data folder
+├── Dockerfile.airflow                                # Airflow image with the code and pinned dbt built in
+├── Makefile                                          # Local and AWS commands
+├── pyproject.toml, uv.lock                           # Python dependencies for the dashboard, notebooks and tools
+└── requirements-dbt.in, requirements-dbt.txt         # dbt versions and the full lock for the Airflow image
 ```
 
 ## Data Pipeline
 
-### Local Pipeline (PostgreSQL)
+Both pipeline DAGs share one ingestion module, `src/ingestion/cms_enrollment.py`. It downloads the release in parallel pages with a resumable checkpoint, checks the schema, writes parquet, validates it, and generates the raw table DDL for either warehouse.
 
-Five-step Airflow DAG (`medicare_enrollment_pipeline_postgres`):
+### Local pipeline (PostgreSQL)
 
-1. `download_from_api` — fetches monthly enrollment data from the CMS API, saves as parquet to the local filesystem
-2. `validate_raw_data` — checks row counts and required columns
-3. `load_to_postgres` — loads parquet into the PostgreSQL staging table
-4. `run_dbt_transforms` — runs dbt models against PostgreSQL (dev target)
-5. `validate_mart` — confirms mart table row counts
+Six-task Airflow DAG (`medicare_enrollment_pipeline_postgres`):
 
-### Cloud Pipeline (Redshift)
+1. `download_from_api` — downloads the release from the CMS API to `data/raw/enrollment/YYYY-MM/` (skipped if the file is already there)
+2. `validate_raw_data` — fails if the row count is too low, the columns differ from the expected 60 in order, or the latest national month is not the requested `release_month`
+3. `load_to_postgres` — creates the raw table if needed, then truncates and reloads it with `COPY` in one transaction
+4. `run_dbt_transforms` — `dbt run` against the `dev` target
+5. `run_dbt_tests` — `dbt test` against the `dev` target
+6. `validate_mart` — checks that the national mart has a plausible number of rows
 
-Eight-step Airflow DAG (`medicare_enrollment_pipeline_redshift`):
+### Cloud pipeline (Redshift)
 
-1. `download_from_api` — fetches from the CMS API, saves parquet on the EC2 instance
-2. `validate_raw_data` — fails the run if the row count is too low, the parquet's columns are not exactly `EXPECTED_COLUMNS` in order (Redshift `COPY` maps parquet columns by position), or the latest national month in the data is not the run's `release_month`
-3. `upload_to_s3` — uploads the parquet to the ephemeral **staging** bucket (re-uploads if the file changed)
-4. `load_s3_to_redshift` — `CREATE TABLE IF NOT EXISTS` (DDL generated from `EXPECTED_COLUMNS`) + `TRUNCATE` + `COPY FROM S3`
-5. `run_dbt_transforms` — `dbt run` against the Redshift `prod` target; the dbt `on-run-start` hook applies all required grants before models build
-6. `run_dbt_tests` — `dbt test` against Redshift (21 data tests, including 0–100 range checks on penetration rates and a guard that they keep their decimals)
-7. `validate_mart` — queries `dbt_medicare.mart_enrollment_national` via the Redshift Data API (reads as the EC2 IAM role)
+Eight-task Airflow DAG (`medicare_enrollment_pipeline_redshift`):
+
+1. `download_from_api` — downloads the release to the EC2 instance
+2. `validate_raw_data` — the same checks as the local DAG; column order matters here because Redshift `COPY` maps parquet columns by position
+3. `upload_to_s3` — uploads the parquet to the ephemeral staging bucket
+4. `load_s3_to_redshift` — `CREATE TABLE IF NOT EXISTS`, `TRUNCATE` and `COPY FROM S3`
+5. `run_dbt_transforms` — `dbt run` against the `prod` target; the `on-run-start` hook applies the grants first
+6. `run_dbt_tests` — `dbt test` against Redshift
+7. `validate_mart` — queries `dbt_medicare.mart_enrollment_national` through the Redshift Data API as the EC2 IAM role
 8. `export_dashboard` — triggers `medicare_dashboard_export` and waits for it to finish
 
-### Dashboard Export Pipeline
+### Dashboard export
 
-`medicare_dashboard_export` has no schedule; the AWS pipeline triggers it as its last step, so a run only succeeds once the dashboard data is written:
+`medicare_dashboard_export` has no schedule. The AWS pipeline triggers it as its last task, so a run only succeeds once the dashboard data is written. It:
 
-- Queries both mart tables from Redshift via the Data API
-- Writes `enrollment_national.csv` and `enrollment_by_state.csv` to the persistent dashboard bucket under `exports/`
-- Streamlit reads these CSVs directly — no direct Redshift connection required from the dashboard
+- Queries both mart tables through the Redshift Data API
+- Writes `exports/mart_enrollment_national/enrollment_national.csv` and `exports/mart_enrollment_by_state/enrollment_by_state.csv` to the persistent dashboard bucket
+
+The dashboard reads these two files and never connects to Redshift.
 
 ## dbt Transformations
 
-The dbt project (`medicare_dbt`) follows a staging and mart layer architecture:
+The dbt project (`medicare_dbt`) has a staging layer and a mart layer, named after the [dbt style guide](https://docs.getdbt.com/best-practices/how-we-structure/1-guide-overview). See `medicare_dbt/README.md` for a short tour.
 
-### Staging Layer (`dbt_medicare` schema, materialized as views)
+### Source
 
-`stg_medicare_enrollment` — cleans and standardizes the raw enrollment table:
-- Casts year to integer
-- Renames all CMS column names to readable equivalents
-- Passes through all geographic levels and months for downstream filtering
+`cms.medicare_monthly_enrollment` is the raw table the DAGs load into `public`. All 60 columns are documented with the CMS definitions in `_cms__sources.yml`.
 
-### Mart Layer (materialized as tables)
+### Staging (view)
 
-`mart_enrollment_national` — one row per month at the national level:
-- Filters to `bene_geo_lvl = 'National'` and excludes annual summary rows
-- Constructs a `report_date` column compatible with both PostgreSQL and Redshift using `{% if target.type == 'redshift' %}` conditional logic
-- Calculates Medicare Advantage and fee-for-service penetration rates as a percentage of total beneficiaries
-- Ordered by `report_date`
+`stg_cms__monthly_enrollment` keeps every row and every column of the source:
 
-`mart_enrollment_by_state` — one row per state per year using the CMS annual snapshot:
-- Filters to `bene_geo_lvl = 'State'` and `month = 'Year'` (CMS annual totals)
-- Excludes unknown state code `'UK'`
-- Includes FIPS codes for choropleth map rendering
-- Calculates Medicare Advantage and fee-for-service penetration rates as a percentage of total beneficiaries
-- Ordered by year and state abbreviation
+- Renames the CMS columns to readable names (`MA_AND_OTH_BENES` becomes `medicare_advantage_beneficiaries`)
+- Casts the year to an integer and every count to `bigint`
+- Turns blank state, county and FIPS values into nulls, and keeps the county name only on county rows
+- Adds `month_number`, `report_date` (null on annual rows) and `is_annual`
 
-### Permissions Bootstrap (`on-run-start` hook)
+### Marts (tables)
 
-Redshift permissions are applied automatically by a dbt `on-run-start` hook (`macros/grant_pipeline_permissions.sql`) rather than by manual SQL. On every `dbt run` against the `prod` target, the hook:
+`mart_enrollment_national` has one row per month for the nation. `mart_enrollment_by_state` has one row per state or territory per month and leaves out the `UK` (unknown) and `FO` (foreign) codes. Both carry the main counts and two rates: `ma_penetration_rate` (Medicare Advantage share of all beneficiaries) and `original_medicare_rate`.
 
-- Creates the IAM database user `IAMR:medicare-analytics-ec2-airflow-role` if it does not already exist (idempotent — skips if present)
-- Grants database and schema privileges to that role, and creates the `dbt_medicare` schema
-- Grants `SELECT` on existing mart tables and sets `ALTER DEFAULT PRIVILEGES` so future dbt-built tables are automatically readable by the IAM role (this is what allows the `validate_mart` task, which reads as the IAM role, to query tables dbt builds as the admin user)
+The rates come from the `pct()` macro, which returns `numeric(5,1)`. Redshift treats a bare `numeric` as `numeric(18,0)`, so without the explicit type the rates would round to whole numbers.
 
-The entire hook is guarded by `{% if execute and target.type == 'redshift' %}`, so it runs only against Redshift. On the local/CI Postgres target it is a no-op — the Redshift-specific `CREATE USER ... WITH PASSWORD DISABLE` syntax is never emitted against Postgres.
+### Permissions (`on-run-start` hook)
 
-Because the hook is idempotent and rebuild-safe, tearing down and recreating the Redshift workgroup requires no manual permission steps — the next pipeline run reapplies everything.
+On Redshift, the `grant_pipeline_permissions()` hook runs before every `dbt run`. It:
 
-### Testing
+- Creates the IAM database user `IAMR:medicare-analytics-ec2-airflow-role` if it does not exist
+- Grants database and schema privileges and creates the `dbt_medicare` schema
+- Grants `SELECT` on existing marts and sets default privileges, so the IAM role can read every table dbt builds as the admin user (this is what lets `validate_mart` and the export DAG run as the instance role)
 
-21 data tests defined across staging and mart layers using `dbt-utils`:
-- `not_null` on key columns in staging and both mart tables
-- `accepted_values` on `bene_geo_lvl` in staging
-- `unique` on `report_date` in `mart_enrollment_national`
-- `unique_combination_of_columns` on `(year, month)` and `(year, state)` to enforce mart grain
-- `accepted_range` 0–100 on `ma_penetration_rate` and `ffs_penetration_rate` in both marts
-- `tests/assert_penetration_rates_keep_decimals.sql`: fails if every national rate is a whole number (guards against Redshift's `::numeric` = `NUMERIC(18,0)` rounding; rates are computed by the `pct()` macro as `NUMERIC(5,1)`)
+The hook is wrapped in `{% if execute and target.type == 'redshift' %}`, so it does nothing on Postgres. Because it is idempotent, a freshly built warehouse needs no manual setup.
 
-Tests run automatically in CI against PostgreSQL, and against Redshift as the `run_dbt_tests` task of every monthly run.
+### Tests
 
-### dbt Documentation
+`dbt build` runs 30 tests:
 
-Live documentation including lineage graph, model descriptions, and column definitions:  
-[https://rdanielsstat.github.io/medicare-analytics/](https://rdanielsstat.github.io/medicare-analytics/)
+- Grain: `unique_combination_of_columns` on `(year, month)` in the national mart and `(report_date, state)` in the state mart, and `unique` on the national `report_date`
+- `not_null` on key columns in staging and both marts
+- `accepted_values` on `month` and `geo_level` in staging
+- `accepted_range` from 0 to 100 on both rates in both marts
+- `tests/assert_penetration_rates_keep_decimals.sql`, which fails if the rates lose their decimal places
 
-To regenerate locally:
+The tests run in CI against Postgres and in every monthly run against Redshift.
+
+### dbt documentation
+
+The lineage graph, model descriptions and column definitions are published at [rdanielsstat.github.io/medicare-analytics](https://rdanielsstat.github.io/medicare-analytics/) from the `docs/` folder. To regenerate it from the local stack:
+
 ```bash
-cd medicare_dbt
-dbt docs generate --profiles-dir ../dbt_profiles --target local
-dbt docs serve --profiles-dir ../dbt_profiles --target local
+make dbt-docs
 ```
+
+This writes `index.html`, `catalog.json` and `manifest.json` into `docs/` and serves a preview at `http://localhost:8001`. Commit the three files to publish them.
 
 ## Data Warehouse Design
 
-**Table:** `public.medicare_monthly_enrollment`
+**Raw table:** `public.medicare_monthly_enrollment`, generated from the expected column list in `src/ingestion/cms_enrollment.py`, so both warehouses get the same columns in the same order.
 
-**Optimization:** `DISTKEY (bene_state_abrvtn)` — `SORTKEY (year, month, bene_state_abrvtn)`
+**Column types:** the 53 count columns are `DOUBLE PRECISION` to match the parquet, where suppressed counts are nulls and pandas stores the columns as `float64`. The seven text columns are `VARCHAR`. The staging model casts the counts to `bigint`.
 
-The distribution key on `bene_state_abrvtn` collocates rows by state across Redshift compute nodes, minimizing data movement for state-based joins and aggregations. The sort key on `(year, month, bene_state_abrvtn)` optimizes the most common query patterns — filtering by time period and slicing by state — by minimizing the number of 1MB blocks scanned per query.
+**Redshift keys:** `DISTKEY (bene_state_abrvtn)` and `SORTKEY (year, month, bene_state_abrvtn)`. The distribution key keeps each state's rows on the same slice for state aggregations, and the sort key lets queries that filter on a period or a state skip blocks. These play the role that partitioning and clustering do in warehouses such as BigQuery. At about 590,000 rows the table is small for Redshift, so the keys matter less here than they would at scale; they are set explicitly to show the design.
 
-In Redshift, `DISTKEY` and `SORTKEY` are the idiomatic equivalents of partitioning and clustering in other data warehouse platforms such as BigQuery. This implementation satisfies the same query optimization goals.
+**Layers:** raw data in `public`, the staging view and mart tables in `dbt_medicare`. The marts are rebuilt in full on every run. Each release from CMS restates the full history, so there is nothing to append incrementally.
 
-All numeric columns use `DOUBLE PRECISION` to match the `float64` types in the source parquet files, avoiding casting overhead during `COPY`.
+## Infrastructure (OpenTofu)
 
-## Infrastructure (OpenTofu / Terraform)
+The infrastructure is split into two OpenTofu stacks with separate state.
 
-Infrastructure is split into two OpenTofu stacks with separate state:
+**Persistent stack (`infra/persistent/`):** the dashboard bucket and nothing else. It has `prevent_destroy`, versioning suspended, and holds only the two export CSV files. Apply it once with `make aws-persistent` (safe to repeat).
 
-**Persistent stack (`infra/persistent/`)** — the dashboard bucket and nothing else. It is never destroyed (`prevent_destroy`), has versioning suspended, and may contain only the two export CSVs. Apply it once (safe to repeat): `make aws-persistent`.
-
-**Ephemeral stack (`infra/`)** — everything a run needs, created at the start of each run and destroyed at the end:
+**Ephemeral stack (`infra/`):** everything a run needs, created at the start of each run and destroyed at the end.
 
 | Resource            | Details                                                         |
 |---------------------|-----------------------------------------------------------------|
 | VPC                 | Dedicated VPC with 3 public subnets across 3 availability zones |
-| EC2                 | `t3.large`, pinned Amazon Linux 2023 AMI, Elastic IP, self-bootstrapping (`bootstrap.sh.tftpl`), terminates itself after `max_instance_hours` as a safety net |
+| EC2                 | `t3.large`, pinned Amazon Linux 2023 AMI, Elastic IP, configures itself at boot (`bootstrap.sh.tftpl`), and terminates itself after `max_instance_hours` as a safety net |
 | Key pair            | Created from your local public key, destroyed with the stack    |
-| S3 staging bucket   | Raw parquet for Redshift `COPY`; `force_destroy`                |
-| Redshift Serverless | 32 RPU base capacity, `medicare_db` database, **VPC-private** (`publicly_accessible = false`) |
-| IAM — EC2 role      | Staging bucket read/write, dashboard bucket `exports/` only, Redshift Data API |
-| IAM — Redshift role | Read the staging bucket for `COPY`                              |
-| Security Groups     | SSH + Airflow UI/API (8080) restricted to `allowed_ssh_cidr`; Redshift (5439) reachable only from the Airflow security group |
+| S3 staging bucket   | Raw parquet for Redshift `COPY`, `force_destroy`                |
+| Redshift Serverless | 32 RPU base capacity, `medicare_db` database, VPC-private       |
+| IAM, EC2 role       | Staging bucket read and write, dashboard bucket `exports/` only, Redshift Data API |
+| IAM, Redshift role  | Reads the staging bucket for `COPY`                             |
+| Security groups     | SSH and the Airflow UI/API (8080) open only to `allowed_ssh_cidr`; Redshift (5439) open only to the Airflow security group |
 
-Pinned so nothing drifts between runs: the AMI (`ec2_ami_id`; `make aws-latest-ami` shows the newest), Docker Compose and buildx versions, the Airflow image (`apache/airflow:2.9.0-python3.12`), the dbt package set (`requirements-dbt.txt`), OpenTofu (`~> 1.12.0`) and the AWS provider (`.terraform.lock.hcl`). Bump any of these deliberately, never implicitly.
+Versions are pinned so each month's rebuild matches the last: the AMI (`ec2_ami_id`; `make aws-latest-ami` shows the newest), the Docker Compose and buildx versions, the Airflow image (`apache/airflow:2.9.0-python3.12`), the dbt packages (`requirements-dbt.txt`, `package-lock.yml`), OpenTofu (`~> 1.12.0`) and the AWS provider (`.terraform.lock.hcl`).
 
-## CI/CD
+## CI
 
-GitHub Actions runs on every push and pull request:
+GitHub Actions runs three jobs on every push and pull request (`.github/workflows/ci.yml`):
 
-**Secrets guard job:**
-- Fails if any `*.tfstate*`, `*.tfvars`, `.env`, `*.pem` or `*.key` file is tracked in git
+**Secrets guard:** fails if any `*.tfstate*`, `*.tfvars`, `.env`, `*.pem` or `*.key` file is tracked.
 
-**Lint job:**
-- Installs `flake8`
-- Lints `dags/`, `src/`, `dashboards/`, and `scripts/` with max line length 120
+**Lint:** runs `ruff check .` with the settings in `pyproject.toml`.
 
-**dbt validation job:**
-- Spins up a PostgreSQL service container and seeds a small sample source table
-- Installs the same pinned dbt set as the Airflow image (`requirements-dbt.txt`) and `dbt-utils` via `dbt deps`
-- Creates a `profiles.yml` pointing to the CI PostgreSQL instance
-- Runs `dbt compile` to validate all model SQL
-- Runs `dbt run` to build the models against the CI PostgreSQL instance
-- Runs `dbt test` — 21 data tests across staging and mart layers
+**dbt:**
 
-CI runs entirely against the `dev` (Postgres) target. The `on-run-start` grants hook is guarded to `target.type == 'redshift'`, so it is skipped in CI — the Redshift-only grant SQL never executes against Postgres.
+- Starts a PostgreSQL 17 service container
+- Creates the raw table with the same DDL code the DAGs use and loads `.github/fixtures/medicare_monthly_enrollment_sample.csv` (42 real rows covering national, state, territory, unknown and foreign codes, suppressed counts, and counties)
+- Installs the same pinned dbt set as the Airflow image (`requirements-dbt.txt`) and runs `dbt deps`
+- Runs `dbt build --target dev`, which builds every model and runs all 30 tests
 
-The CI configuration is at `.github/workflows/ci.yml`.
+CI uses only the Postgres `dev` target, so the Redshift grants hook is skipped.
 
 ## Dashboard
 
-The Streamlit dashboard is deployed at Streamlit Community Cloud and detects its environment automatically:
+The dashboard is deployed on Streamlit Community Cloud. It reads the two CSV exports from S3, or the local Postgres marts when `S3_BUCKET` is not set or `DASHBOARD_DATA_SOURCE=postgres`. Data is cached for an hour, so a new monthly export appears without restarting the app.
 
-- **Local:** connects to PostgreSQL via SQLAlchemy, reads from the `dbt_medicare` schema
-- **Cloud:** reads pre-exported CSV files from S3 via boto3
+**Current enrollment:** a donut chart of the Medicare Advantage and Original Medicare split for the latest month, with the total in the center, and three cards for total, Medicare Advantage and Original Medicare enrollment. Each card shows the change from the same month a year earlier; recent months are revised by CMS, so year-over-year changes are more reliable than month-over-month ones.
 
-**Row 1 — Enrollment Summary**
+**Medicare Advantage by state:** a map of the states shaded by Medicare Advantage share or by the change in share from a year earlier, with a year slider (each year shows its latest month, so the current year shows the most recent data) and lists of the five highest and lowest states. A toggle switches to a sortable table that includes the territories.
 
-A donut chart showing the current MA vs FFS split with total beneficiaries at center, alongside three KPI metric cards displaying total beneficiaries, Medicare Advantage enrollment, and Fee-for-Service enrollment — each with month-over-month deltas.
+**National trends:** monthly lines for total, Medicare Advantage and Original Medicare enrollment since 2013, and a stacked area chart of each program's share, marked at the month Medicare Advantage passed 50%.
 
-**Row 2 — State-Level View**
-
-A US choropleth map shaded by Medicare Advantage penetration rate, with a year slider and a toggle to switch to a sortable state-level data table. Hover data includes MA rate, FFS rate, and total beneficiaries per state.
-
-**Row 3 — Enrollment Trends**
-
-Two side-by-side yearly trend charts: an enrollment count line chart showing total, MA, and FFS beneficiaries in millions; and a stacked area chart showing MA vs FFS share of total enrollment as a percentage over time.
+![Streamlit 1](docs/images/streamlit_dashboard1.png)
+![Streamlit 2](docs/images/streamlit_dashboard2.png)
+![Streamlit 3](docs/images/streamlit_dashboard3.png)
 
 ## Local Setup
 
 ### Prerequisites
 
 - Docker Desktop
-- Python 3.12+
-- `uv` package manager (`pip install uv`)
-- AWS CLI (for cloud deployment only)
-- OpenTofu (for infrastructure provisioning only)
+- [uv](https://docs.astral.sh/uv/), which installs Python 3.12 for you
+- For the AWS run only: the AWS CLI and OpenTofu 1.12
 
 ### 1. Clone the repository
+
 ```bash
 git clone https://github.com/rdanielsstat/medicare-analytics.git
 cd medicare-analytics
 ```
 
-### 2. Install dependencies
+### 2. Install the Python dependencies
+
 ```bash
 uv sync
 ```
 
+This installs the dashboard, notebook and lint dependencies into `.venv`. dbt is not installed on your machine; it runs inside the Airflow image.
+
 ### 3. Configure environment variables
+
 ```bash
 cp .env.example .env
-# Edit .env with your values
 ```
 
-`.env` is gitignored and local to your machine. It holds the local Postgres, pgAdmin and Airflow settings, plus the AWS access keys and bucket name the local Streamlit dashboard uses to read the exported CSVs. See `.env.example` for every variable.
+Fill in the Postgres, pgAdmin and Airflow values (`.env.example` shows how to generate the Fernet and secret keys). The S3 and AWS key settings are only needed if you want the local dashboard to read the exported CSVs from S3.
 
-### 4. Start services
+### 4. Start the services
+
 ```bash
 make up
 ```
 
-This builds the Airflow image and starts PostgreSQL, Airflow (scheduler + webserver), and pgAdmin using `docker-compose.yml` plus the local overlay `docker-compose.local.yml`. Locally, DAG and `src/` changes are picked up live; dbt changes need `make up` again (dbt and its packages are baked into the image). Downloads land directly in the local master folder `data/raw/enrollment/`.
+This builds the Airflow image and starts PostgreSQL, the Airflow scheduler and webserver, and pgAdmin, using `docker-compose.yml` with the local overlay `docker-compose.local.yml`. DAG and `src/` changes are picked up live. dbt changes need another `make up`, because the dbt project is built into the image.
 
-### 5. Access Airflow
+### 5. Open Airflow
 
-Navigate to `http://localhost:8080` — username `admin`, password `AIRFLOW_ADMIN_PASSWORD` from `.env` (default `admin`).
+Go to `http://localhost:8080` and sign in as `admin` with the `AIRFLOW_ADMIN_PASSWORD` from `.env` (default `admin`).
 
-### 6. Trigger the pipeline
+### 6. Run the pipeline
 
-In the Airflow UI, trigger `medicare_enrollment_pipeline_postgres` with parameter:
-```json
-{"release_month": "2025-12"}
-```
-
-### 7. Run the dashboard locally
 ```bash
-cd dashboards
-streamlit run app.py
+make trigger MONTH=2026-08
 ```
+
+Without `MONTH`, it runs the latest month CMS has published. You can also trigger `medicare_enrollment_pipeline_postgres` in the Airflow UI with `{"release_month": "2026-08"}`. The first run downloads about 85 MB; later runs of the same month reuse the file.
+
+### 7. Run the dashboard
+
+```bash
+make streamlit-local
+```
+
+This reads the marts from local Postgres. `make streamlit` reads the CSV exports from S3 instead.
 
 ### Makefile commands
+
 ```bash
-make up        # Build and start all local services
-make down      # Stop all local services
-make logs      # Tail logs
-make restart   # Restart local services
-make trigger month=2026-08   # Trigger the local Postgres pipeline
+make up                     # Build and start the local services
+make down                   # Stop the local services
+make logs                   # Follow the service logs
+make restart                # Stop, rebuild and start
+make trigger MONTH=2026-08  # Run the local pipeline (default: latest CMS month)
+make dbt-build              # dbt build against local Postgres
+make dbt-docs               # Regenerate docs/ and preview it
+make streamlit-local        # Dashboard from local Postgres
+make streamlit              # Dashboard from the S3 exports
+make airflow                # Open the Airflow UI
+make pgadmin                # Open pgAdmin
 ```
 
 ## Cloud Deployment (AWS)
 
-The AWS run is driven entirely from your Mac. There is no SSH, no editing files on the server, and no clicking through the Airflow UI: after `tofu apply` the EC2 instance installs pinned tooling, clones this repository, writes its own `.env` from OpenTofu values, builds the image and starts Airflow (`infra/bootstrap.sh.tftpl`). Airflow Variables are passed in as environment variables.
+The AWS run is driven from your machine with one command. After `tofu apply`, the EC2 instance installs pinned tooling, clones this repository, writes its own `.env` from OpenTofu values, builds the image and starts Airflow (`infra/bootstrap.sh.tftpl`). There is no SSH session or manual setup on the server.
 
-### Prerequisites (one-time)
+### Prerequisites (one time)
 
-- AWS CLI configured (`~/.aws/credentials`, admin/infra user), OpenTofu 1.12, `uv`
-- Your EC2 key's public half on disk (derive it from the private key with `ssh-keygen -y -f your-key.pem > your-key.pub`)
-- `infra/terraform.tfvars` created from `infra/terraform.tfvars.example`
-- The dashboard bucket adopted into the persistent stack: `make aws-persistent`
+- AWS CLI configured (`~/.aws/credentials`) with an admin or infrastructure user, OpenTofu 1.12 and `uv`
+- The public half of your EC2 key on disk (`ssh-keygen -y -f your-key.pem > your-key.pub`)
+- `infra/terraform.tfvars`, created from `infra/terraform.tfvars.example`
+- The dashboard bucket in the persistent stack: `make aws-persistent`
 
-### Monthly Run Checklist
+### Monthly run
 
-When new CMS data is published (typically mid-month):
+CMS usually publishes a new month in the middle of the following month. To load it:
 
-**1. Make sure the code you want to run is committed and pushed.** The EC2 instance clones `git_ref` (default `main`) from GitHub.
+**1. Push the code you want to run.** The EC2 instance clones `git_ref` (default `main`) from GitHub.
 
-**2. Run it:**
+**2. Run the batch:**
+
 ```bash
-make aws-monthly                 # runs the latest month CMS has published
-make aws-monthly MONTH=2026-08   # or name it explicitly
+make aws-monthly
 ```
 
-This one command:
+This runs the latest month CMS has published. Use `make aws-monthly MONTH=2026-08` to name a month, and add `FORCE=1` to rerun a month the dashboard already has.
 
-1. **Preflight** (`make aws-preflight`, changes nothing): OpenTofu version, AWS credentials, `terraform.tfvars` (required keys, password rules, your public key), that your current IP matches `allowed_ssh_cidr`, that the persistent stack owns the dashboard bucket, that AWS is clean from the last run, that local code matches `origin/main`, and that `MONTH` is the latest CMS month and not already on the dashboard (`FORCE=1` to rerun a month)
-2. **Up**: `tofu apply` of the ephemeral stack
-3. **Wait**: polls Airflow until it is healthy and the DAG is loaded (bootstrap takes about 10 minutes)
-4. **Run**: triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log
-5. **Fetch**: copies the new raw parquet into the local master folder `data/raw/enrollment/YYYY-MM/` (files there are only ever added, never overwritten or deleted)
-6. **Down — always, even if a step above failed or you press Ctrl-C**: fetches any raw data not yet saved locally, runs `tofu destroy`, purges anything in the dashboard bucket except the two current CSVs, then **verifies** that nothing else exists: no EC2, EIP, volumes, key pair, VPC, security groups, Redshift workgroup/namespace/snapshots, IAM roles, other project buckets, or anything else tagged `Project=medicare-analytics`
+The command runs these steps in order:
 
-If the raw parquet cannot be saved locally, teardown stops before destroying the staging bucket and says so. Fix the problem and rerun `make aws-down`, or use `make aws-down DESTROY_ANYWAY=1`.
+1. **Preflight** (`make aws-preflight`, changes nothing) — checks the OpenTofu version, AWS credentials, `terraform.tfvars`, your IP against `allowed_ssh_cidr`, that the persistent stack owns the dashboard bucket, that nothing is left from the last run, that local code matches `origin/main`, and that the month is the latest CMS month and not already on the dashboard
+2. **Up** — `tofu apply` of the ephemeral stack
+3. **Wait** — polls Airflow until it is healthy and the DAG has loaded (about 10 minutes)
+4. **Run** — triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log
+5. **Fetch** — copies the new parquet into `data/raw/enrollment/YYYY-MM/`; files in that folder are only ever added, never overwritten or deleted
+6. **Down** — runs even if an earlier step failed or you press Ctrl-C: saves any raw data not yet copied, runs `tofu destroy`, removes anything in the dashboard bucket other than the two CSV files, then verifies that no EC2 instance, Elastic IP, volume, key pair, VPC, security group, Redshift workgroup, namespace or snapshot, IAM role, other project bucket, or resource tagged `Project=medicare-analytics` remains
 
-**3. Verify the dashboard** at https://medicare-analytics.streamlit.app/ shows the new month.
+If the raw parquet cannot be saved locally, teardown stops before destroying the staging bucket and says so. Fix the problem and run `make aws-down` again, or `make aws-down DESTROY_ANYWAY=1` to destroy without saving.
 
-![Streamlit 1](docs/images/streamlit_dashboard1.png)
-![Streamlit 2](docs/images/streamlit_dashboard2.png)
-![Streamlit 3](docs/images/streamlit_dashboard3.png)
+**3. Check the dashboard** at https://medicare-analytics.streamlit.app/ for the new month.
 
 ### Individual steps
 
-Each step can be run on its own, for debugging:
+Each step can be run on its own for debugging:
 
 ```bash
 make aws-preflight [MONTH=YYYY-MM]
@@ -440,56 +476,66 @@ make aws-up
 make aws-wait
 make aws-run MONTH=YYYY-MM
 make aws-fetch
-make aws-down          # always safe to run; ends with verification
-make aws-verify        # confirm AWS holds only the dashboard bucket + 2 CSVs
+make aws-down    # Always safe to run; ends with verification
+make aws-verify  # Confirm AWS holds only the dashboard bucket and its 2 CSV files
 ```
 
-While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -chdir=infra output airflow_ui_url`), user `admin`, password `airflow_admin_password` from `terraform.tfvars`. Your IP must match `allowed_ssh_cidr`.
+While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -chdir=infra output airflow_ui_url`), user `admin`, password `airflow_admin_password` from `terraform.tfvars`. Port 8080 is open only to `allowed_ssh_cidr`. `make aws-wait` and `make aws-run` call the Airflow API on that port, so preflight stops if your current IP is outside it.
 
 ![Airflow Redshift](docs/images/airflow_redshift.png)
 
 ### Troubleshooting
 
-- **Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-<command>[-<month>].log`** (gitignored) and prints the path at the end. The screen shows a condensed view (tofu progress lines, not the full plan); the log file has everything. Start there.
-- **Bootstrap did not finish**: `make aws-wait` prints the instance's console output. The full log is `/var/log/medicare-bootstrap.log` on the instance (`ssh -i <your key> ec2-user@<ec2_public_ip>`).
-- **A task failed**: `make aws-run` prints the failed task's log; the UI has the rest. Fix, commit, push, then `make aws-down` and start again — the environment is never patched in place.
-- **Forgot to tear down / laptop closed mid-run**: `make aws-down`. As a backstop the EC2 instance terminates itself after `max_instance_hours` (default 8).
+Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-<command>[-<month>].log` and prints the path at the end. The screen shows a condensed view; start with the log file.
 
-## Environment Variable Handling
+| Problem | What to do |
+|---------|------------|
+| Preflight: IP outside `allowed_ssh_cidr` | Your public IP changed. Set `allowed_ssh_cidr = "<your ip>/32"` in `terraform.tfvars` as the message says. |
+| Preflight: AWS not clean | A previous run did not finish teardown. Run `make aws-down`, then start again. |
+| Preflight: local code differs from `origin/main` | Commit and push. The instance runs what is on GitHub, not your working copy. |
+| Preflight: month already on the dashboard | Add `FORCE=1` if you mean to rerun it. |
+| `make aws-wait` times out | It prints the instance's console output. The full bootstrap log is `/var/log/medicare-bootstrap.log` on the instance (`ssh -i <your key> ec2-user@<ec2_public_ip>`). Usual causes are a failed image build or a GitHub clone problem. |
+| A task fails | `make aws-run` prints the task log, and teardown runs anyway. Fix the code, push, and run `make aws-monthly` again. The environment is never patched in place. |
+| `validate_raw_data` fails on the month | CMS has not finished publishing that month, or the month is wrong. Check the dataset page and the `MONTH` you passed. |
+| `validate_raw_data` fails on columns | CMS changed the file layout. Update `EXPECTED_COLUMNS` in `src/ingestion/cms_enrollment.py` and the source documentation in dbt. |
+| Teardown stops before destroying the staging bucket | The raw parquet could not be copied locally (disk space, network). Fix it and run `make aws-down`, or use `DESTROY_ANYWAY=1`. |
+| `make aws-verify` reports leftovers | Run `make aws-down` again. It is safe to repeat and verifies at the end. |
+| Laptop closed or the run was interrupted | Run `make aws-down`. The EC2 instance also terminates itself after `max_instance_hours` (default 8). |
+| Dashboard errors after a push | Streamlit Cloud redeploys on push, but the CSV files only change on the next AWS run. If the code expects new columns, run `make aws-monthly FORCE=1`. |
+| Local: DAG missing in the UI | `docker compose -f docker-compose.yml -f docker-compose.local.yml exec airflow-scheduler airflow dags list-import-errors` |
+| Local: port 5432 or 8080 in use | Stop the other service, or change `POSTGRES_PORT` in `.env`. |
 
-- `.env` — gitignored, local to your Mac. Holds local Postgres/pgAdmin/Airflow settings and the AWS keys the local Streamlit dashboard uses. Keys in this file are fine; it is never committed (CI fails if it is) and never copied to AWS.
-- `.env.example` — committed template for the local `.env`
-- `infra/terraform.tfvars` — gitignored. Holds the Redshift admin password and Airflow admin password for the AWS run. OpenTofu renders the EC2 instance's own `.env` from these values at boot; Postgres, Fernet and webserver secrets for the instance are generated on the instance.
-- OpenTofu state (`*.tfstate*`) — gitignored, local only. CI fails if any state file is ever tracked.
-- Streamlit secrets — configured in the Streamlit Community Cloud UI
+## Environment Variables and Secrets
 
-### AWS Credential Contexts
+- `.env` — gitignored, local only. Holds the local Postgres, pgAdmin and Airflow settings and, optionally, the AWS keys the local dashboard uses to read S3. It is never committed (CI fails if it is) and never copied to AWS.
+- `.env.example` — the committed template for `.env`
+- `infra/terraform.tfvars` — gitignored. Holds the Redshift and Airflow admin passwords for the AWS run. OpenTofu renders the instance's `.env` from these at boot; the instance generates its own Postgres, Fernet and webserver secrets.
+- OpenTofu state (`*.tfstate*`) — gitignored and local only. CI fails if a state file is ever tracked.
+- Streamlit secrets — set in the Streamlit Community Cloud settings, or `.streamlit/secrets.toml` locally (gitignored)
 
-| Context                   | Credential Source                    | User                                          |
-|---------------------------|--------------------------------------|-----------------------------------------------|
-| OpenTofu and `make aws-*` | `~/.aws/credentials` default profile | IAM admin/infra user                          |
-| Streamlit dashboard       | `.streamlit/secrets.toml` (cloud) or `.env` (local) | `streamlit-dashboard` IAM user (S3 read-only) |
-| Airflow on EC2            | EC2 instance profile (automatic)     | IAM role via instance metadata                |
+### AWS credentials
+
+| Context                   | Credential source                                    | Identity                                     |
+|---------------------------|------------------------------------------------------|----------------------------------------------|
+| OpenTofu and `make aws-*` | `~/.aws/credentials` default profile                 | IAM admin or infrastructure user             |
+| Streamlit dashboard       | Streamlit secrets (cloud) or `.env` (local)          | `streamlit-dashboard` IAM user, S3 read-only |
+| Airflow on EC2            | EC2 instance profile                                 | IAM role from instance metadata              |
 
 ## Notebooks
 
-Exploratory notebooks are in `notebooks/`:
+- `notebooks/01_explore_enrollment_data.ipynb` — first look at the raw CMS file: shape, years, geography levels, the row key, and national trends by program and by race
+- `notebooks/02_query_postgres.ipynb` — queries the local warehouse after a pipeline run: row counts by layer, the national mart, the latest state figures, and the annual rows in staging
 
-- `01_explore_enrollment_data.ipynb` — initial data exploration of the CMS dataset
-- `02_query_postgres.ipynb` — querying the local PostgreSQL warehouse
-- `03_app_testing.ipynb` — prototyping dashboard queries
+Open them in VS Code or JupyterLab with the `.venv` kernel (`uv sync` installs `ipykernel`).
 
 ## Logging
 
-Monthly AWS runs: see `logs/aws-runs/` (one file per `make aws-*` command, full tofu and pipeline output).
+- **AWS runs:** `logs/aws-runs/`, one file per `make aws-*` command with the full OpenTofu and pipeline output
+- **Airflow tasks, local:** `logs/dag_id=<dag>/run_id=<run>/task_id=<task>/attempt=<n>.log` (gitignored, mounted by `docker-compose.local.yml`)
+- **Airflow tasks, EC2:** the `airflow_logs` Docker volume, readable in the Airflow UI and printed by `make aws-run` on failure
 
-Locally, Airflow task logs are written to `logs/` (gitignored, bind-mounted by `docker-compose.local.yml`); on EC2 they live in the `airflow_logs` Docker volume and are readable in the Airflow UI or via `make aws-run` on failure. Each task run produces a structured log file at:
-```
-logs/dag_id=<dag>/run_id=<run>/task_id=<task>/attempt=<n>.log
-```
-
-Application-level logging uses Python's standard `logging` module with `INFO` level throughout the DAG and loader modules.
+The DAGs and the ingestion module log with Python's `logging` module at `INFO` level.
 
 ## Acknowledgments
 
-This project was built as part of the [Data Engineering Zoomcamp](https://github.com/DataTalksClub/data-engineering-zoomcamp) by [Alexey Grigorev](https://github.com/alexeygrigorev) and [DataTalks.Club](https://datatalks.club).
+This project was built as part of the February to March 2026 cohort of the [Data Engineering Zoomcamp](https://github.com/DataTalksClub/data-engineering-zoomcamp) by [Alexey Grigorev](https://github.com/alexeygrigorev) and [DataTalks.Club](https://datatalks.club).

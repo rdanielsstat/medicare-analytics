@@ -10,15 +10,6 @@ medicare_dbt:
       dbname: "{{ env_var('POSTGRES_DB') }}"
       schema: dbt_medicare
       threads: 4
-    local:
-      type: postgres
-      host: localhost
-      port: 5432
-      user: "{{ env_var('POSTGRES_USER') }}"
-      password: "{{ env_var('POSTGRES_PASSWORD') }}"
-      dbname: "{{ env_var('POSTGRES_DB') }}"
-      schema: dbt_medicare
-      threads: 4
     prod:
       type: redshift
       host: "{{ env_var('REDSHIFT_HOST') }}"

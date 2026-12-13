@@ -1,42 +1,158 @@
 version: 2
 
 models:
-  - name: stg_medicare_enrollment
-    description: "Cleaned and standardized Medicare enrollment data. Passes through all geographic levels and months for downstream mart filtering. Column names are renamed for readability."
+  - name: stg_cms__monthly_enrollment
+    description: >
+      Cleaned CMS Medicare Monthly Enrollment data: one row per geography per month, plus
+      CMS's annual person-year rows (is_annual = true). Columns are renamed from the CMS
+      abbreviations, counts are cast to BIGINT and each monthly row gets a report_date.
+      All geography levels are kept so the marts can filter to the grain they need.
+      Counts suppressed by CMS are null.
     columns:
+      - name: report_date
+        description: "First day of the enrollment month. Null on annual rows."
+        data_tests:
+          - not_null:
+              config:
+                where: "not is_annual"
       - name: year
-        description: "Enrollment year cast to integer."
-        tests:
+        description: "Calendar year of enrollment."
+        data_tests:
           - not_null
       - name: month
-        description: "Enrollment month as a full month name, or 'Year' for annual summary rows."
-        tests:
-          - not_null
-      - name: bene_geo_lvl
-        description: "Geographic aggregation level: National, State, or County."
-        tests:
+        description: "Month name, or 'Year' on annual person-year rows."
+        data_tests:
           - not_null
           - accepted_values:
-              values: ['National', 'State', 'County']
-      - name: total_beneficiaries
-        description: "Total Medicare beneficiaries."
+              arguments:
+                values: ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+                         'August', 'September', 'October', 'November', 'December', 'Year']
+      - name: month_number
+        description: "Month number from 1 to 12. Null on annual rows."
+      - name: is_annual
+        description: "True on CMS's annual person-year rows (month = 'Year'), false on monthly rows."
+      - name: geo_level
+        description: "Geography level of the row: National, State or County."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['National', 'State', 'County']
       - name: state
-        description: "Two-letter state abbreviation."
+        description: "Two-letter state or territory abbreviation. 'US' on national rows, 'UK' for unknown, 'FO' for foreign and other outlying areas."
       - name: state_name
-        description: "Full state name."
+        description: "State or territory name ('National' on national rows)."
       - name: county
-        description: "County name."
+        description: "County name on county rows, null otherwise."
       - name: fips_code
-        description: "Five-digit FIPS code."
-      - name: original_medicare_benes
-        description: "Beneficiaries enrolled in Original Medicare (Fee-for-Service)."
-      - name: medicare_advantage_benes
-        description: "Beneficiaries enrolled in Medicare Advantage and other managed care plans."
+        description: "FIPS code: 2-digit state code on state rows, 5-digit state and county code on county rows, null on national rows."
+      - name: total_beneficiaries
+        description: "All Medicare beneficiaries."
+        data_tests:
+          - not_null:
+              config:
+                where: "geo_level = 'National'"
+      - name: original_medicare_beneficiaries
+        description: "Beneficiaries in Original Medicare (fee-for-service)."
+      - name: medicare_advantage_beneficiaries
+        description: "Beneficiaries in Medicare Advantage and other health plans."
       - name: aged_beneficiaries
-        description: "Beneficiaries enrolled due to age (65+)."
+        description: "Beneficiaries entitled by age (65 and over)."
+      - name: aged_esrd_beneficiaries
+        description: "Aged beneficiaries with End Stage Renal Disease (ESRD)."
+      - name: aged_no_esrd_beneficiaries
+        description: "Aged beneficiaries without ESRD."
       - name: disabled_beneficiaries
-        description: "Beneficiaries enrolled due to disability."
+        description: "Beneficiaries entitled by disability (under 65)."
+      - name: disabled_esrd_beneficiaries
+        description: "Disabled beneficiaries with ESRD, plus beneficiaries entitled by ESRD only."
+      - name: disabled_no_esrd_beneficiaries
+        description: "Disabled beneficiaries without ESRD."
       - name: male_beneficiaries
         description: "Male beneficiaries."
       - name: female_beneficiaries
         description: "Female beneficiaries."
+      - name: white_beneficiaries
+        description: "Non-Hispanic white beneficiaries."
+      - name: black_beneficiaries
+        description: "Non-Hispanic Black or African American beneficiaries."
+      - name: asian_pacific_islander_beneficiaries
+        description: "Asian or Pacific Islander beneficiaries."
+      - name: hispanic_beneficiaries
+        description: "Hispanic beneficiaries."
+      - name: american_indian_alaska_native_beneficiaries
+        description: "American Indian or Alaska Native beneficiaries."
+      - name: other_race_beneficiaries
+        description: "Beneficiaries whose race is not elsewhere classified."
+      - name: age_under_25_beneficiaries
+        description: "Beneficiaries under age 25."
+      - name: age_25_to_44_beneficiaries
+        description: "Beneficiaries aged 25 to 44."
+      - name: age_45_to_64_beneficiaries
+        description: "Beneficiaries aged 45 to 64."
+      - name: age_65_to_69_beneficiaries
+        description: "Beneficiaries aged 65 to 69."
+      - name: age_70_to_74_beneficiaries
+        description: "Beneficiaries aged 70 to 74."
+      - name: age_75_to_79_beneficiaries
+        description: "Beneficiaries aged 75 to 79."
+      - name: age_80_to_84_beneficiaries
+        description: "Beneficiaries aged 80 to 84."
+      - name: age_85_to_89_beneficiaries
+        description: "Beneficiaries aged 85 to 89."
+      - name: age_90_to_94_beneficiaries
+        description: "Beneficiaries aged 90 to 94."
+      - name: age_over_94_beneficiaries
+        description: "Beneficiaries over age 94."
+      - name: dual_eligible_beneficiaries
+        description: "Beneficiaries eligible for both Medicare and Medicaid (dual eligibles)."
+      - name: full_dual_beneficiaries
+        description: "Dual eligibles with full Medicaid benefits."
+      - name: partial_dual_beneficiaries
+        description: "Dual eligibles with partial Medicaid benefits."
+      - name: medicare_only_beneficiaries
+        description: "Beneficiaries with Medicare only (not dual eligible)."
+      - name: qmb_only_beneficiaries
+        description: "Qualified Medicare Beneficiaries (QMB) without other Medicaid coverage."
+      - name: qmb_plus_beneficiaries
+        description: "QMB beneficiaries who also receive full Medicaid benefits."
+      - name: slmb_only_beneficiaries
+        description: "Specified Low-Income Medicare Beneficiaries (SLMB) without other Medicaid coverage."
+      - name: slmb_plus_beneficiaries
+        description: "SLMB beneficiaries who also receive full Medicaid benefits."
+      - name: qdwi_qi_beneficiaries
+        description: "Qualified Disabled and Working Individuals and Qualifying Individuals."
+      - name: other_full_dual_beneficiaries
+        description: "Other full-benefit dual eligibles not in the QMB or SLMB groups."
+      - name: part_a_and_b_beneficiaries
+        description: "Beneficiaries enrolled in both Part A and Part B."
+      - name: part_a_and_b_original_medicare_beneficiaries
+        description: "Original Medicare beneficiaries enrolled in both Part A and Part B."
+      - name: part_a_and_b_medicare_advantage_beneficiaries
+        description: "Medicare Advantage beneficiaries enrolled in both Part A and Part B."
+      - name: part_a_beneficiaries
+        description: "Beneficiaries enrolled in Part A (hospital insurance)."
+      - name: part_a_original_medicare_beneficiaries
+        description: "Original Medicare beneficiaries enrolled in Part A."
+      - name: part_a_medicare_advantage_beneficiaries
+        description: "Medicare Advantage beneficiaries enrolled in Part A."
+      - name: part_b_beneficiaries
+        description: "Beneficiaries enrolled in Part B (medical insurance)."
+      - name: part_b_original_medicare_beneficiaries
+        description: "Original Medicare beneficiaries enrolled in Part B."
+      - name: part_b_medicare_advantage_beneficiaries
+        description: "Medicare Advantage beneficiaries enrolled in Part B."
+      - name: part_d_beneficiaries
+        description: "Beneficiaries with Part D prescription drug coverage."
+      - name: part_d_pdp_beneficiaries
+        description: "Part D beneficiaries in a stand-alone Prescription Drug Plan (PDP)."
+      - name: part_d_mapd_beneficiaries
+        description: "Part D beneficiaries in a Medicare Advantage Prescription Drug plan (MA-PD)."
+      - name: part_d_lis_deemed_beneficiaries
+        description: "Part D beneficiaries automatically deemed eligible for the full low-income subsidy (LIS)."
+      - name: part_d_lis_full_beneficiaries
+        description: "Part D beneficiaries who applied for and receive the full LIS."
+      - name: part_d_lis_partial_beneficiaries
+        description: "Part D beneficiaries who applied for and receive a partial LIS."
+      - name: part_d_no_lis_beneficiaries
+        description: "Part D beneficiaries with no LIS."

@@ -34,7 +34,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import boto3
@@ -383,7 +383,7 @@ def run(month: str, timeout_h: float = 6) -> None:
     out = tofu_outputs()
     url, auth = out["airflow_ui_url"], ("admin", out["airflow_admin_password"])
     api = f"{url}/api/v1/dags/{PIPELINE_DAG}/dagRuns"
-    run_id = f"monthly__{month}__{datetime.now(timezone.utc):%Y%m%dT%H%M%S}"
+    run_id = f"monthly__{month}__{datetime.now(UTC):%Y%m%dT%H%M%S}"
     resp = requests.post(api, auth=auth, timeout=30,
                          json={"dag_run_id": run_id, "conf": {"release_month": month}})
     resp.raise_for_status()
@@ -660,7 +660,7 @@ def down(force: bool = False) -> None:
     else:
         raise SystemExit("tofu destroy failed twice: run `make aws-down` again and read the error")
     purge_dashboard_bucket()
-    for attempt in range(6):  # tagging API lags deletes by a minute or two
+    for _ in range(6):  # tagging API lags deletes by a minute or two
         problems = verify(quiet=True)
         if not problems:
             break
@@ -699,13 +699,13 @@ def main() -> None:
             if not isinstance(exc.code, int):
                 print(exc.code, file=sys.stderr)
             log(f"FAILED. Full log: {log_path}")
-            raise SystemExit(1)
+            raise SystemExit(1) from None
         log(f"Full log: {log_path}")
     except BaseException:
         import traceback
         traceback.print_exc()
         log(f"FAILED. Full log: {log_path}")
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     else:
         log(f"Full log: {log_path}")
 

@@ -94,7 +94,7 @@ def export_marts_to_s3(**context) -> None:
             "description": "national enrollment",
         },
         {
-            "sql": "SELECT * FROM dbt_medicare.mart_enrollment_by_state ORDER BY year, state",
+            "sql": "SELECT * FROM dbt_medicare.mart_enrollment_by_state ORDER BY report_date, state",
             "key": "exports/mart_enrollment_by_state/enrollment_by_state.csv",
             "description": "enrollment by state",
         },

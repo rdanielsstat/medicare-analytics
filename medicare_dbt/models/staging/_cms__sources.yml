@@ -1,7 +1,144 @@
 version: 2
 
 sources:
-  - name: medicare
+  - name: cms
+    description: >
+      Medicare Monthly Enrollment, published monthly by the Centers for Medicare & Medicaid
+      Services (CMS) and loaded in full from the CMS data API by the pipeline DAGs.
+      Column definitions follow the CMS data dictionary.
     schema: public
     tables:
       - name: medicare_monthly_enrollment
+        description: >
+          Monthly and yearly Medicare enrollment counts from January 2013, at national,
+          state/territory and county level. Monthly rows count beneficiaries enrolled in that
+          month. Rows with month = 'Year' are annual person-year counts: the months each
+          beneficiary was enrolled during the year, summed and divided by 12. CMS suppresses
+          counts of 1 to 10 (published as *) and some further counts so the suppressed values
+          cannot be recalculated; suppressed counts load as null.
+        meta:
+          owner: Centers for Medicare & Medicaid Services
+          dataset: https://data.cms.gov/summary-statistics-on-beneficiary-enrollment/medicare-and-medicaid-reports/medicare-monthly-enrollment
+          data_dictionary: https://data.cms.gov/resources/medicare-monthly-enrollment-data-dictionary
+          methodology: https://data.cms.gov/resources/medicare-monthly-enrollment-methodology
+        columns:
+          - name: year
+            description: "Calendar year of enrollment (text, e.g. '2026')."
+          - name: month
+            description: "Month of enrollment as a full month name, or 'Year' for the annual person-year row."
+          - name: bene_geo_lvl
+            description: "Geography level the row is aggregated to: National, State or County."
+          - name: bene_state_abrvtn
+            description: "State abbreviation of beneficiary residence. 'US' on national rows, 'UK' for unknown and 'FO' for foreign and other outlying areas."
+          - name: bene_state_desc
+            description: "State or territory of beneficiary residence ('National' on national rows)."
+          - name: bene_county_desc
+            description: "County of beneficiary residence ('Total' on national and state rows)."
+          - name: bene_fips_cd
+            description: "FIPS code of beneficiary residence: 2-digit state code on state rows, 5-digit state and county code on county rows, empty on national rows."
+          - name: tot_benes
+            description: "Count of all Medicare beneficiaries."
+          - name: orgnl_mdcr_benes
+            description: "Count of all Original Medicare beneficiaries."
+          - name: ma_and_oth_benes
+            description: "Count of all Medicare Advantage and Other Health Plan beneficiaries."
+          - name: aged_tot_benes
+            description: "Count of Medicare aged beneficiaries."
+          - name: aged_esrd_benes
+            description: "Count of Medicare aged beneficiaries with End Stage Renal Disease."
+          - name: aged_no_esrd_benes
+            description: "Count of Medicare aged beneficiaries without End Stage Renal Disease."
+          - name: dsbld_tot_benes
+            description: "Count of Medicare disabled beneficiaries."
+          - name: dsbld_esrd_and_esrd_only_benes
+            description: "Count of Medicare disabled beneficiaries with End Stage Renal Disease and beneficiaries with End Stage Renal Disease only."
+          - name: dsbld_no_esrd_benes
+            description: "Count of Medicare disabled beneficiaries without End Stage Renal Disease."
+          - name: male_tot_benes
+            description: "Count of male Medicare beneficiaries."
+          - name: female_tot_benes
+            description: "Count of female Medicare beneficiaries."
+          - name: white_tot_benes
+            description: "Count of non-Hispanic white Medicare beneficiaries."
+          - name: black_tot_benes
+            description: "Count of non-Hispanic Black or African American Medicare beneficiaries."
+          - name: api_tot_benes
+            description: "Count of Asian or Pacific Islander Medicare beneficiaries."
+          - name: hspnc_tot_benes
+            description: "Count of Hispanic Medicare beneficiaries."
+          - name: natind_tot_benes
+            description: "Count of American Indian or Alaska Native Medicare beneficiaries."
+          - name: othr_tot_benes
+            description: "Count of Medicare beneficiaries with race not elsewhere classified."
+          - name: age_lt_25_benes
+            description: "Count of Medicare beneficiaries under the age of 25."
+          - name: age_25_to_44_benes
+            description: "Count of Medicare beneficiaries between the ages of 25 and 44."
+          - name: age_45_to_64_benes
+            description: "Count of Medicare beneficiaries between the ages of 45 and 64."
+          - name: age_65_to_69_benes
+            description: "Count of Medicare beneficiaries between the ages of 65 and 69."
+          - name: age_70_to_74_benes
+            description: "Count of Medicare beneficiaries between the ages of 70 and 74."
+          - name: age_75_to_79_benes
+            description: "Count of Medicare beneficiaries between the ages of 75 and 79."
+          - name: age_80_to_84_benes
+            description: "Count of Medicare beneficiaries between the ages of 80 and 84."
+          - name: age_85_to_89_benes
+            description: "Count of Medicare beneficiaries between the ages of 85 and 89."
+          - name: age_90_to_94_benes
+            description: "Count of Medicare beneficiaries between the ages of 90 and 94."
+          - name: age_gt_94_benes
+            description: "Count of Medicare beneficiaries over the age of 94."
+          - name: dual_tot_benes
+            description: "Count of all beneficiaries qualified to receive Medicare and Medicaid benefits."
+          - name: full_dual_tot_benes
+            description: "Count of beneficiaries qualified to receive Medicare and full Medicaid benefits."
+          - name: part_dual_tot_benes
+            description: "Count of beneficiaries qualified to receive Medicare and partial Medicaid benefits."
+          - name: nodual_tot_benes
+            description: "Count of beneficiaries qualified to receive Medicare only benefits."
+          - name: qmb_only_benes
+            description: "Qualified Medicare Beneficiaries without other Medicaid: entitled to Part A, income up to 100% of the federal poverty level, limited resources. Medicaid pays their Part A premiums (if any) and Part B premiums."
+          - name: qmb_plus_benes
+            description: "Qualified Medicare Beneficiaries who also meet the requirements of a separate Medicaid eligibility group and receive full Medicaid benefits."
+          - name: slmb_only_benes
+            description: "Specified Low-Income Medicare Beneficiaries without other Medicaid: entitled to Part A, income between 100% and 120% of the federal poverty level. Medicaid pays only the Part B premium."
+          - name: slmb_plus_benes
+            description: "Specified Low-Income Medicare Beneficiaries who also qualify for full Medicaid benefits under a separate eligibility group."
+          - name: qdwi_qi_benes
+            description: "Qualified Disabled and Working Individuals (Medicaid pays the Part A premium) and Qualifying Individuals (Medicaid pays the Part B premium, subject to state funding)."
+          - name: othr_full_dual_mdcd_benes
+            description: "Beneficiaries entitled to Part A and/or Part B who qualify for full Medicaid benefits but are not in the QMB or SLMB groups."
+          - name: a_b_tot_benes
+            description: "Count of Medicare beneficiaries enrolled in Hospital Insurance (Part A) and Supplementary Medical Insurance (Part B)."
+          - name: a_b_orgnl_mdcr_benes
+            description: "Count of Original Medicare beneficiaries enrolled in Part A and Part B."
+          - name: a_b_ma_and_oth_benes
+            description: "Count of Medicare Advantage and Other Health Plan beneficiaries enrolled in Part A and Part B."
+          - name: a_tot_benes
+            description: "Count of Medicare beneficiaries enrolled in Hospital Insurance (Part A)."
+          - name: a_orgnl_mdcr_benes
+            description: "Count of Original Medicare beneficiaries enrolled in Part A."
+          - name: a_ma_and_oth_benes
+            description: "Count of Medicare Advantage and Other Health Plan beneficiaries enrolled in Part A."
+          - name: b_tot_benes
+            description: "Count of Medicare beneficiaries enrolled in Supplementary Medical Insurance (Part B)."
+          - name: b_orgnl_mdcr_benes
+            description: "Count of Original Medicare beneficiaries enrolled in Part B."
+          - name: b_ma_and_oth_benes
+            description: "Count of Medicare Advantage and Other Health Plan beneficiaries enrolled in Part B."
+          - name: prscrptn_drug_tot_benes
+            description: "Count of all Medicare Prescription Drug (Part D) beneficiaries."
+          - name: prscrptn_drug_pdp_benes
+            description: "Count of Part D beneficiaries enrolled in a stand-alone Prescription Drug Plan."
+          - name: prscrptn_drug_mapd_benes
+            description: "Count of Part D beneficiaries enrolled in a Medicare Advantage Prescription Drug plan."
+          - name: prscrptn_drug_deemed_eligible_full_lis_benes
+            description: "Beneficiaries automatically deemed eligible for the Part D low-income subsidy (LIS): full-benefit dual eligibles, SSI recipients and Medicare Savings Program participants."
+          - name: prscrptn_drug_full_lis_benes
+            description: "Beneficiaries outside the deemed groups who applied for and receive the full low-income subsidy."
+          - name: prscrptn_drug_partial_lis_benes
+            description: "Beneficiaries outside the deemed groups who applied for and receive a partial low-income subsidy."
+          - name: prscrptn_drug_no_lis_benes
+            description: "Count of Medicare Part D beneficiaries with no low-income subsidy."

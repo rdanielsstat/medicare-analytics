@@ -18,7 +18,6 @@ logs/
 medicare_dbt/dbt_packages/
 medicare_dbt/target/
 medicare_dbt/logs/
-medicare_dbt/package-lock.yml
 
 # Jupyter
 .ipynb_checkpoints/

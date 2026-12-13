@@ -2,8 +2,8 @@
 dags/medicare_enrollment_pipeline_redshift.py
 
 End-to-end Medicare Monthly Enrollment pipeline for AWS:
-    1. download_from_api     — fetch latest data from CMS API, save as parquet
-    2. validate_raw_data     — check row counts and expected columns
+    1. download_from_api     — fetch the dataset from the CMS API, save as parquet
+    2. validate_raw_data     — row count, exact column order, latest month
     3. upload_to_s3          — upload parquet to the ephemeral S3 staging bucket
     4. load_s3_to_redshift   — COPY from S3 into Redshift Serverless
     5. run_dbt_transforms    — refresh dbt staging + mart models (Redshift target)
@@ -23,6 +23,9 @@ their values come from tofu via infra/bootstrap.sh.tftpl):
     REDSHIFT_DATABASE      — Redshift database name
     AWS_REGION             — AWS region (default: us-east-1)
 dbt reads REDSHIFT_HOST / REDSHIFT_ADMIN_USER / REDSHIFT_ADMIN_PASSWORD env vars.
+
+Download, validation and the table DDL are shared with the local pipeline in
+src/ingestion/cms_enrollment.py.
 """
 from __future__ import annotations
 
@@ -36,13 +39,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import boto3
-import pandas as pd
-import requests
 from airflow import DAG
 from airflow.models import Variable
 from airflow.operators.bash import BashOperator
 from airflow.operators.python import PythonOperator
 from airflow.operators.trigger_dagrun import TriggerDagRunOperator
+
+from src.ingestion.cms_enrollment import download_parquet, table_ddl, validate_parquet
 
 logger = logging.getLogger(__name__)
 
@@ -55,84 +58,6 @@ DBT_SCHEMA = "dbt_medicare"
 DATA_DIR = Path("/opt/airflow/data/raw/enrollment")
 DBT_PROJECT_DIR = "/opt/airflow/dbt/medicare_dbt"
 DBT_PROFILES_DIR = "/opt/airflow/dbt/profiles"
-
-API_URL = "https://data.cms.gov/data-api/v1/dataset/d7fabe1e-d19b-4333-9eff-e80e0643f2fd/data"
-NUMERIC_COLS = [
-    "TOT_BENES",
-    "ORGNL_MDCR_BENES",
-    "MA_AND_OTH_BENES",
-    "AGED_TOT_BENES",
-    "AGED_ESRD_BENES",
-    "AGED_NO_ESRD_BENES",
-    "DSBLD_TOT_BENES",
-    "DSBLD_ESRD_AND_ESRD_ONLY_BENES",
-    "DSBLD_NO_ESRD_BENES",
-    "MALE_TOT_BENES",
-    "FEMALE_TOT_BENES",
-    "WHITE_TOT_BENES",
-    "BLACK_TOT_BENES",
-    "API_TOT_BENES",
-    "HSPNC_TOT_BENES",
-    "NATIND_TOT_BENES",
-    "OTHR_TOT_BENES",
-    "AGE_LT_25_BENES",
-    "AGE_25_TO_44_BENES",
-    "AGE_45_TO_64_BENES",
-    "AGE_65_TO_69_BENES",
-    "AGE_70_TO_74_BENES",
-    "AGE_75_TO_79_BENES",
-    "AGE_80_TO_84_BENES",
-    "AGE_85_TO_89_BENES",
-    "AGE_90_TO_94_BENES",
-    "AGE_GT_94_BENES",
-    "DUAL_TOT_BENES",
-    "FULL_DUAL_TOT_BENES",
-    "PART_DUAL_TOT_BENES",
-    "NODUAL_TOT_BENES",
-    "QMB_ONLY_BENES",
-    "QMB_PLUS_BENES",
-    "SLMB_ONLY_BENES",
-    "SLMB_PLUS_BENES",
-    "QDWI_QI_BENES",
-    "OTHR_FULL_DUAL_MDCD_BENES",
-    "A_B_TOT_BENES",
-    "A_B_ORGNL_MDCR_BENES",
-    "A_B_MA_AND_OTH_BENES",
-    "A_TOT_BENES",
-    "A_ORGNL_MDCR_BENES",
-    "A_MA_AND_OTH_BENES",
-    "B_TOT_BENES",
-    "B_ORGNL_MDCR_BENES",
-    "B_MA_AND_OTH_BENES",
-    "PRSCRPTN_DRUG_TOT_BENES",
-    "PRSCRPTN_DRUG_PDP_BENES",
-    "PRSCRPTN_DRUG_MAPD_BENES",
-    "PRSCRPTN_DRUG_DEEMED_ELIGIBLE_FULL_LIS_BENES",
-    "PRSCRPTN_DRUG_FULL_LIS_BENES",
-    "PRSCRPTN_DRUG_PARTIAL_LIS_BENES",
-    "PRSCRPTN_DRUG_NO_LIS_BENES",
-]
-
-# Text columns and their Redshift widths, in the order CMS publishes them
-TEXT_COL_TYPES = {
-    "YEAR": "VARCHAR(10)",
-    "MONTH": "VARCHAR(10)",
-    "BENE_GEO_LVL": "VARCHAR(50)",
-    "BENE_STATE_ABRVTN": "VARCHAR(2)",
-    "BENE_STATE_DESC": "VARCHAR(100)",
-    "BENE_COUNTY_DESC": "VARCHAR(100)",
-    "BENE_FIPS_CD": "VARCHAR(5)",
-}
-
-# The single source of truth for column order. Redshift COPY from parquet maps
-# columns by POSITION, not name, so the parquet file and the table DDL must
-# both follow this list exactly. The download writes it in this order and
-# validate_raw_data fails if anything differs.
-EXPECTED_COLUMNS = list(TEXT_COL_TYPES) + NUMERIC_COLS
-
-MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July",
-               "August", "September", "October", "November", "December"]
-
 
 def get_var(key: str, default: str = "") -> str:
     """Read from Airflow Variables with environment variable fallback."""
@@ -154,221 +79,27 @@ def require_var(key: str) -> str:
 # Task functions
 # -----------------------------
 def download_from_api(**context) -> str:
-    """Fetch latest data from CMS API and save as parquet. Returns path to file.
-
-    Pages are fetched by several worker threads at once and appended in order
-    to a .jsonl checkpoint, so a retried task resumes where the last attempt
-    stopped instead of starting over. Conversion to parquet is done in chunks
-    to keep memory use flat.
-    """
-    import json
-    import time
-    from concurrent.futures import ThreadPoolExecutor
-    from requests.adapters import HTTPAdapter
-    from urllib3.util.retry import Retry
-    import pyarrow as pa
-    import pyarrow.parquet as pq
-
+    """Fetch the dataset from the CMS API into a parquet file on the instance."""
     conf = context["dag_run"].conf
     release_month = conf.get("release_month")
-    force = conf.get("force", False)
-    page_size = int(conf.get("page_size", 1000))
-    workers = int(conf.get("workers", 4))
-
     if not release_month:
-        raise ValueError("release_month must be passed in dag_run config, e.g. {'release_month': '2025-11'}")
-
-    out_dir = DATA_DIR / release_month
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"medicare_monthly_enrollment_{release_month}.parquet"
-    partial_path = out_dir / f"medicare_monthly_enrollment_{release_month}.jsonl"
-
-    if out_path.exists() and not force:
-        logger.info("File already exists at %s, skipping download.", out_path)
-        context["ti"].xcom_push(key="parquet_path", value=str(out_path))
-        return str(out_path)
-
-    if force and partial_path.exists():
-        partial_path.unlink()
-
-    # Resume from checkpoint without loading the file into memory
-    start_offset = 0
-    if partial_path.exists():
-        with open(partial_path, "rb+") as f:
-            size = f.seek(0, os.SEEK_END)
-            if size:
-                f.seek(size - 1)
-                if f.read(1) != b"\n":
-                    # Drop a trailing half-written line: cut after the last newline
-                    keep = 0
-                    pos = size
-                    block = 1 << 20
-                    while pos > 0:
-                        begin = max(0, pos - block)
-                        f.seek(begin)
-                        idx = f.read(pos - begin).rfind(b"\n")
-                        if idx != -1:
-                            keep = begin + idx + 1
-                            break
-                        pos = begin
-                    f.truncate(keep)
-        with open(partial_path, "rb") as f:
-            start_offset = sum(1 for _ in f)
-        logger.info("Resuming from offset %d", start_offset)
-
-    session = requests.Session()
-    retry = Retry(
-        total=5,
-        backoff_factor=2.0,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=["GET"],
+        raise ValueError("release_month must be passed in dag_run config, e.g. {'release_month': '2026-08'}")
+    path = download_parquet(
+        release_month,
+        DATA_DIR,
+        force=conf.get("force", False),
+        page_size=int(conf.get("page_size", 1000)),
+        workers=int(conf.get("workers", 4)),
     )
-    session.mount("https://", HTTPAdapter(max_retries=retry, pool_maxsize=workers))
-
-    def fetch_page(page_offset: int) -> list:
-        response = session.get(
-            API_URL,
-            params={"offset": page_offset, "size": page_size},
-            timeout=(10, 180),  # connect, read
-        )
-        response.raise_for_status()
-        return response.json()
-
-    started = time.monotonic()
-    fetched = 0
-    pages = 0
-    short_page_seen = False
-    pool = ThreadPoolExecutor(max_workers=workers)
-    try:
-        with open(partial_path, "a") as f:
-            pending = {}  # offset -> future, always `workers` requests in flight
-            next_submit = start_offset
-            next_write = start_offset
-            while True:
-                while len(pending) < workers:
-                    pending[next_submit] = pool.submit(fetch_page, next_submit)
-                    next_submit += page_size
-
-                # Block on the oldest page so rows are always written in order
-                page = pending.pop(next_write).result()
-
-                if not page:
-                    break
-                if short_page_seen:
-                    raise RuntimeError(
-                        "API returned a short page before the end of the data. "
-                        "Retry with a smaller page_size."
-                    )
-                if len(page) < page_size:
-                    short_page_seen = True  # fine if the next page is empty
-
-                for row in page:
-                    f.write(json.dumps(row) + "\n")
-                f.flush()
-                fetched += len(page)
-                next_write += page_size
-                pages += 1
-                if pages % 25 == 0:
-                    elapsed = time.monotonic() - started
-                    logger.info(
-                        "Fetched %d rows total (%.0f rows/min this run)",
-                        start_offset + fetched,
-                        fetched / elapsed * 60,
-                    )
-    finally:
-        pool.shutdown(wait=False, cancel_futures=True)
-
-    # Convert in chunks so memory use stays flat regardless of row count.
-    # dtype=False keeps values as strings (preserves leading zeros in FIPS codes).
-    tmp_path = out_path.with_suffix(".parquet.tmp")
-    writer = None
-    schema = None
-    total_rows = 0
-    try:
-        reader = pd.read_json(
-            partial_path, lines=True, chunksize=50_000, dtype=False, convert_dates=False
-        )
-        for chunk in reader:
-            if writer is None:
-                # Fail on schema drift instead of loading shifted columns
-                missing = sorted(set(EXPECTED_COLUMNS) - set(chunk.columns))
-                extra = sorted(set(chunk.columns) - set(EXPECTED_COLUMNS))
-                if missing or extra:
-                    raise ValueError(
-                        f"CMS API columns changed. Missing: {missing}. Unexpected: {extra}. "
-                        "Update EXPECTED_COLUMNS, the Redshift table and dbt models together."
-                    )
-            chunk = chunk.reindex(columns=EXPECTED_COLUMNS)
-            numeric = NUMERIC_COLS
-            text = list(TEXT_COL_TYPES)
-            chunk[numeric] = chunk[numeric].apply(pd.to_numeric, errors="coerce")
-            chunk[text] = chunk[text].astype("string")
-
-            table = pa.Table.from_pandas(chunk, preserve_index=False)
-            if writer is None:
-                schema = table.schema
-                writer = pq.ParquetWriter(tmp_path, schema, compression="snappy")
-            else:
-                table = table.cast(schema)
-            writer.write_table(table)
-            total_rows += len(chunk)
-    finally:
-        if writer is not None:
-            writer.close()
-
-    # Rename only after a complete write, so a crash never leaves a partial
-    # parquet that the "already exists" check would mistake for a good one.
-    os.replace(tmp_path, out_path)
-    partial_path.unlink()
-    logger.info("Saved %d rows to %s", total_rows, out_path)
-
-    context["ti"].xcom_push(key="parquet_path", value=str(out_path))
-    return str(out_path)
+    context["ti"].xcom_push(key="parquet_path", value=str(path))
+    return str(path)
 
 
 def validate_raw_data(**context) -> None:
-    """Check the parquet before loading: row count, exact column order, and that
-    the data really is the release_month this run is labelled with."""
-    import pyarrow.parquet as pq
-
+    """Row count, exact column order (COPY maps parquet columns by position),
+    and that the data really is the run's release_month."""
     parquet_path = context["ti"].xcom_pull(task_ids="download_from_api", key="parquet_path")
-    release_month = context["dag_run"].conf["release_month"]
-    pf = pq.ParquetFile(parquet_path)
-
-    min_expected_rows = 100_000
-    n_rows = pf.metadata.num_rows
-    assert n_rows >= min_expected_rows, (
-        f"Row count too low: {n_rows:,} — expected at least {min_expected_rows:,}. "
-        "Possible incomplete download."
-    )
-
-    # COPY maps by position: the file must match EXPECTED_COLUMNS exactly
-    actual = pf.schema_arrow.names
-    if actual != EXPECTED_COLUMNS:
-        diffs = [f"#{i}: expected {e!r}, got {a!r}"
-                 for i, (e, a) in enumerate(zip(EXPECTED_COLUMNS, actual)) if e != a]
-        raise ValueError(
-            f"Parquet columns do not match EXPECTED_COLUMNS ({len(actual)} vs {len(EXPECTED_COLUMNS)} "
-            f"columns). First differences: {diffs[:5]}"
-        )
-
-    # The latest national month in the data must be the month we are labelling it
-    t = pq.read_table(parquet_path, columns=["YEAR", "MONTH", "BENE_GEO_LVL"])
-    months = {
-        (int(y), MONTH_NAMES.index(m) + 1)
-        for y, m, g in zip(t["YEAR"].to_pylist(), t["MONTH"].to_pylist(), t["BENE_GEO_LVL"].to_pylist())
-        if g == "National" and m in MONTH_NAMES
-    }
-    latest_y, latest_m = max(months)
-    latest = f"{latest_y}-{latest_m:02d}"
-    if latest != release_month:
-        raise ValueError(
-            f"Downloaded data runs through {latest}, but this run is release_month={release_month}. "
-            "CMS has either not published that month yet or already published a newer one; "
-            f"rerun with release_month={latest}."
-        )
-
-    logger.info("Validation passed: %d rows, %d columns, data through %s", n_rows, len(actual), latest)
+    validate_parquet(parquet_path, context["dag_run"].conf["release_month"])
 
 
 def upload_to_s3(**context) -> str:
@@ -432,20 +163,10 @@ def load_s3_to_redshift(**context) -> None:
                 raise RuntimeError(f"Redshift statement failed: {desc.get('Error')}")
             time.sleep(2)
 
-    # Create table if not exists with distribution and sort keys for query performance.
-    # Columns come from EXPECTED_COLUMNS so the table can never drift from the file.
-    column_ddl = ",\n            ".join(
-        f"{col.lower():<45} {TEXT_COL_TYPES.get(col, 'DOUBLE PRECISION')}" for col in EXPECTED_COLUMNS
-    )
-    run_sql(f"""
-        CREATE TABLE IF NOT EXISTS {TARGET_SCHEMA}.{TARGET_TABLE} (
-            {column_ddl}
-        )
-        DISTKEY (bene_state_abrvtn)
-        SORTKEY (year, month, bene_state_abrvtn);
-    """)
+    # DDL is generated from EXPECTED_COLUMNS, with DISTKEY/SORTKEY for Redshift
+    run_sql(table_ddl(TARGET_SCHEMA, TARGET_TABLE, "redshift"))
 
-    # Full reload — truncate first
+    # Full reload: truncate first
     run_sql(f"TRUNCATE TABLE {TARGET_SCHEMA}.{TARGET_TABLE};")
 
     # COPY from S3

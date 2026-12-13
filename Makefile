@@ -1,9 +1,11 @@
 # ─────────────────────────────────────────
-# Medicare Analytics — Makefile
+# Medicare Analytics
 # ─────────────────────────────────────────
 
-# ── Local stack (Docker on your Mac) ─────
+# ── Local stack (Docker) ─────────────────
 COMPOSE_LOCAL = docker compose -f docker-compose.yml -f docker-compose.local.yml
+AIRFLOW_EXEC  = $(COMPOSE_LOCAL) exec -T airflow-scheduler
+DBT_FLAGS     = --project-dir /opt/airflow/dbt/medicare_dbt --profiles-dir /opt/airflow/dbt/profiles --target dev
 
 up:
 	$(COMPOSE_LOCAL) up -d --build
@@ -23,17 +25,13 @@ rebuild:
 logs:
 	$(COMPOSE_LOCAL) logs -f
 
-month ?= 2025-12
-
+# Trigger the local pipeline. MONTH defaults to the latest month CMS has published.
 trigger:
-	docker exec -it airflow_webserver airflow dags trigger medicare_enrollment_pipeline_postgres \
-		--conf '{"release_month": "$(month)"}'
+	@month="$(MONTH)"; [ -n "$$month" ] || month=$$(uv run python -m src.ingestion.cms_enrollment latest); \
+	echo "Triggering medicare_enrollment_pipeline_postgres for $$month"; \
+	$(AIRFLOW_EXEC) airflow dags trigger medicare_enrollment_pipeline_postgres --conf "{\"release_month\": \"$$month\"}"
 
-trigger-force:
-	docker exec -it airflow_webserver airflow dags trigger medicare_enrollment_pipeline_postgres \
-		--conf '{"release_month": "$(month)", "force": true}'
-
-# ── AWS monthly batch (run from your Mac) ─
+# ── AWS monthly batch ─────────────────────
 # One command does everything and ALWAYS tears down, even on failure:
 #   make aws-monthly                 # month = latest published by CMS
 #   make aws-monthly MONTH=2026-08
@@ -78,19 +76,24 @@ aws-latest-ami:
 		--filters 'Name=name,Values=al2023-ami-2023.*-x86_64' 'Name=virtualization-type,Values=hvm' \
 		--query 'sort_by(Images,&CreationDate)[-1].[ImageId,Name]' --output text
 
-# ── dbt (from your Mac against local Postgres) ─
-dbt-run:
-	cd medicare_dbt && dbt run --profiles-dir ../dbt_profiles --target local
+# ── dbt (in the running Airflow container, against local Postgres) ─
+dbt-build:
+	$(AIRFLOW_EXEC) dbt build $(DBT_FLAGS)
 
-dbt-test:
-	cd medicare_dbt && dbt test --profiles-dir ../dbt_profiles --target local
-
+# Regenerate the dbt docs site in docs/ (published by GitHub Pages) and preview it
 dbt-docs:
-	cd medicare_dbt && dbt docs generate --profiles-dir ../dbt_profiles --target local && dbt docs serve --profiles-dir ../dbt_profiles --target local
+	$(AIRFLOW_EXEC) dbt docs generate $(DBT_FLAGS)
+	for f in index.html catalog.json manifest.json; do \
+		docker cp airflow_scheduler:/opt/airflow/dbt/medicare_dbt/target/$$f docs/$$f; done
+	@echo "Preview at http://localhost:8001 (Ctrl-C to stop)"
+	uv run python -m http.server 8001 --directory docs
 
 # ── Dashboard ────────────────────────────
 streamlit:
 	uv run streamlit run dashboards/app.py
+
+streamlit-local:
+	DASHBOARD_DATA_SOURCE=postgres uv run streamlit run dashboards/app.py
 
 # ── Tools ────────────────────────────────
 pgadmin:
@@ -99,6 +102,6 @@ pgadmin:
 airflow:
 	open http://localhost:8080
 
-.PHONY: up down down-v restart rebuild logs trigger trigger-force aws-monthly aws-preflight aws-up \
-	aws-wait aws-run aws-fetch aws-down aws-verify aws-persistent aws-latest-ami dbt-run dbt-test \
-	dbt-docs streamlit pgadmin airflow
+.PHONY: up down down-v restart rebuild logs trigger aws-monthly aws-preflight aws-up aws-wait aws-run \
+	aws-fetch aws-down aws-verify aws-persistent aws-latest-ami dbt-build dbt-docs streamlit \
+	streamlit-local pgadmin airflow

@@ -9,7 +9,7 @@ jobs:
     name: No state, tfvars, .env or keys tracked
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Fail if sensitive files are tracked
         run: |
@@ -22,39 +22,16 @@ jobs:
     name: Lint Python
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
+      - uses: astral-sh/setup-uv@v10
 
-      - name: Install flake8
-        run: pip install flake8
-
-      - name: Lint DAGs
-        run: flake8 dags/ --max-line-length=120 --ignore=E501,W503,E402
-
-      - name: Lint source
-        run: flake8 src/ --max-line-length=120 --ignore=E501,W503
-
-      - name: Lint dashboards
-        run: flake8 dashboards/ --max-line-length=120 --ignore=E501,W503
-
-      - name: Lint scripts
-        run: flake8 scripts/ --max-line-length=120 --ignore=E501,W503
+      - name: Ruff (rules in pyproject.toml)
+        run: uvx ruff check .
 
   dbt:
-    name: Validate dbt
+    name: Build and test dbt on Postgres
     runs-on: ubuntu-latest
-    env:
-      POSTGRES_USER: airflow
-      POSTGRES_PASSWORD: airflow
-      POSTGRES_DB: airflow
-      POSTGRES_PORT: 5432
-      REDSHIFT_ENDPOINT: dummy.redshift.amazonaws.com
-      REDSHIFT_DATABASE: medicare_db
-      REDSHIFT_ADMIN_USERNAME: admin
 
     services:
       postgres:
@@ -71,18 +48,30 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
-    steps:
-      - uses: actions/checkout@v4
+    env:
+      PGHOST: localhost
+      PGUSER: airflow
+      PGPASSWORD: airflow
+      PGDATABASE: airflow
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
-      - name: Install dbt (same pinned set as the Airflow image)
-        run: pip install -r requirements-dbt.txt
+      - name: Install dbt (same pinned set as the Airflow image) and the ingestion module's needs
+        run: pip install -r requirements-dbt.txt pandas pyarrow requests
 
-      - name: Create dbt profiles
+      - name: Create the raw table from the shared DDL and load the sample
+        # 42 real CMS rows: national months for 2025-2026, a few states (including
+        # suppressed counts) and two counties. See .github/fixtures/.
+        run: |
+          python -c "from src.ingestion.cms_enrollment import table_ddl; print(table_ddl('public', 'medicare_monthly_enrollment'))" | psql -v ON_ERROR_STOP=1
+          psql -v ON_ERROR_STOP=1 -c "\copy public.medicare_monthly_enrollment FROM '.github/fixtures/medicare_monthly_enrollment_sample.csv' WITH (FORMAT csv, HEADER true)"
+
+      - name: Create dbt profile
         run: |
           mkdir -p ~/.dbt
           cat > ~/.dbt/profiles.yml << EOF
@@ -98,58 +87,12 @@ jobs:
                 dbname: airflow
                 schema: dbt_medicare
                 threads: 4
-              prod:
-                type: redshift
-                method: iam
-                host: dummy.redshift.amazonaws.com
-                port: 5439
-                dbname: medicare_db
-                schema: dbt_medicare
-                threads: 4
-                ra3_node: true
-                region: us-east-1
-                user: admin
           EOF
-
-      - name: Create source table
-        run: |
-          PGPASSWORD=airflow psql -h localhost -U airflow -d airflow -c "
-          CREATE SCHEMA IF NOT EXISTS public;
-          CREATE TABLE IF NOT EXISTS public.medicare_monthly_enrollment (
-            year VARCHAR(10),
-            month VARCHAR(20),
-            bene_geo_lvl VARCHAR(20),
-            bene_state_abrvtn VARCHAR(5),
-            bene_state_desc VARCHAR(50),
-            bene_county_desc VARCHAR(100),
-            bene_fips_cd VARCHAR(10),
-            tot_benes DOUBLE PRECISION,
-            orgnl_mdcr_benes DOUBLE PRECISION,
-            ma_and_oth_benes DOUBLE PRECISION,
-            aged_tot_benes DOUBLE PRECISION,
-            dsbld_tot_benes DOUBLE PRECISION,
-            male_tot_benes DOUBLE PRECISION,
-            female_tot_benes DOUBLE PRECISION
-          );
-          INSERT INTO public.medicare_monthly_enrollment VALUES
-            ('2025', 'December', 'National', NULL, NULL, NULL, NULL, 67000000, 30000000, 37000000, 55000000, 12000000, 32000000, 35000000),
-            ('2025', 'December', 'State', 'CA', 'California', NULL, '06000', 6000000, 2500000, 3500000, 5000000, 1000000, 2800000, 3200000),
-            ('2025', 'Year', 'State', 'CA', 'California', NULL, '06000', 6000000, 2500000, 3500000, 5000000, 1000000, 2800000, 3200000),
-            ('2025', 'December', 'County', 'CA', 'California', 'Los Angeles', '06037', NULL, NULL, NULL, NULL, NULL, NULL, NULL);
-          "
 
       - name: dbt deps
         working-directory: medicare_dbt
-        run: dbt deps --profiles-dir ~/.dbt
+        run: dbt deps
 
-      - name: dbt compile (dev)
+      - name: dbt build (models and tests)
         working-directory: medicare_dbt
-        run: dbt compile --profiles-dir ~/.dbt --target dev
-
-      - name: dbt run (dev)
-        working-directory: medicare_dbt
-        run: dbt run --profiles-dir ~/.dbt --target dev
-
-      - name: dbt test (dev)
-        working-directory: medicare_dbt
-        run: dbt test --profiles-dir ~/.dbt --target dev
+        run: dbt build --target dev

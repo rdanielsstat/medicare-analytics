@@ -2,100 +2,134 @@ version: 2
 
 models:
   - name: mart_enrollment_national
-    description: "Monthly national Medicare enrollment totals from 2013 to present. One row per month. Excludes annual summary rows and sub-national geographies. Used for the national enrollment trend charts in the dashboard."
-    tests:
+    description: >
+      National Medicare enrollment, one row per month since January 2013. Feeds the
+      dashboard's summary cards and trend charts.
+    data_tests:
       - dbt_utils.unique_combination_of_columns:
-          combination_of_columns: [year, month]
+          arguments:
+            combination_of_columns: [year, month]
     columns:
       - name: report_date
-        description: "First day of the enrollment month, constructed from year and month fields."
-        tests:
+        description: "First day of the enrollment month."
+        data_tests:
           - not_null
           - unique
       - name: year
-        description: "Enrollment year."
-        tests:
+        description: "Calendar year of enrollment."
+        data_tests:
           - not_null
       - name: month
-        description: "Enrollment month as a full month name."
-        tests:
+        description: "Month name."
+        data_tests:
           - not_null
       - name: total_beneficiaries
-        description: "Total Medicare beneficiaries nationally that month."
-        tests:
+        description: "All Medicare beneficiaries enrolled that month."
+        data_tests:
           - not_null
-      - name: original_medicare_benes
-        description: "Beneficiaries enrolled in Original Medicare (Fee-for-Service)."
-      - name: medicare_advantage_benes
-        description: "Beneficiaries enrolled in Medicare Advantage and other managed care plans."
+      - name: original_medicare_beneficiaries
+        description: "Beneficiaries in Original Medicare (fee-for-service)."
+        data_tests:
+          - not_null
+      - name: medicare_advantage_beneficiaries
+        description: "Beneficiaries in Medicare Advantage and other health plans."
+        data_tests:
+          - not_null
       - name: aged_beneficiaries
-        description: "Beneficiaries enrolled due to age (65+)."
+        description: "Beneficiaries entitled by age (65 and over)."
       - name: disabled_beneficiaries
-        description: "Beneficiaries enrolled due to disability."
+        description: "Beneficiaries entitled by disability (under 65)."
       - name: male_beneficiaries
         description: "Male beneficiaries."
       - name: female_beneficiaries
         description: "Female beneficiaries."
+      - name: dual_eligible_beneficiaries
+        description: "Beneficiaries eligible for both Medicare and Medicaid."
+      - name: part_d_beneficiaries
+        description: "Beneficiaries with Part D prescription drug coverage."
       - name: ma_penetration_rate
-        description: "Medicare Advantage beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
-        tests:
+        description: "Medicare Advantage share of total beneficiaries, in percent, one decimal place."
+        data_tests:
+          - not_null
           - dbt_utils.accepted_range:
-              min_value: 0
-              max_value: 100
-      - name: ffs_penetration_rate
-        description: "Fee-for-Service beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
-        tests:
+              arguments:
+                min_value: 0
+                max_value: 100
+      - name: original_medicare_rate
+        description: "Original Medicare share of total beneficiaries, in percent, one decimal place."
+        data_tests:
+          - not_null
           - dbt_utils.accepted_range:
-              min_value: 0
-              max_value: 100
+              arguments:
+                min_value: 0
+                max_value: 100
 
   - name: mart_enrollment_by_state
-    description: "Annual Medicare enrollment by state using CMS annual snapshot rows. One row per state per year. Excludes territories with unknown state codes. Used for the choropleth map and state-level table in the dashboard."
-    tests:
+    description: >
+      Medicare enrollment by state and territory, one row per state per month since
+      January 2013. Excludes CMS's unknown ('UK') and foreign ('FO') rows. Feeds the
+      dashboard's state map and table. Counts suppressed by CMS are null, and so is the
+      rate computed from them.
+    data_tests:
       - dbt_utils.unique_combination_of_columns:
-          combination_of_columns: [year, state]
+          arguments:
+            combination_of_columns: [report_date, state]
     columns:
+      - name: report_date
+        description: "First day of the enrollment month."
+        data_tests:
+          - not_null
       - name: year
-        description: "Enrollment year."
-        tests:
+        description: "Calendar year of enrollment."
+        data_tests:
+          - not_null
+      - name: month
+        description: "Month name."
+        data_tests:
           - not_null
       - name: state
-        description: "Two-letter state abbreviation."
-        tests:
+        description: "Two-letter state or territory abbreviation."
+        data_tests:
           - not_null
       - name: state_name
-        description: "Full state name."
-        tests:
+        description: "State or territory name."
+        data_tests:
           - not_null
       - name: fips_code
-        description: "Five-digit FIPS code. Used for choropleth map rendering."
-        tests:
+        description: "Two-digit state FIPS code."
+        data_tests:
           - not_null
       - name: total_beneficiaries
-        description: "Total Medicare beneficiaries in the state that year."
-        tests:
+        description: "All Medicare beneficiaries in the state that month."
+        data_tests:
           - not_null
-      - name: original_medicare_benes
-        description: "Beneficiaries enrolled in Original Medicare (Fee-for-Service)."
-      - name: medicare_advantage_benes
-        description: "Beneficiaries enrolled in Medicare Advantage and other managed care plans."
+      - name: original_medicare_beneficiaries
+        description: "Beneficiaries in Original Medicare (fee-for-service)."
+      - name: medicare_advantage_beneficiaries
+        description: "Beneficiaries in Medicare Advantage and other health plans."
       - name: aged_beneficiaries
-        description: "Beneficiaries enrolled due to age (65+)."
+        description: "Beneficiaries entitled by age (65 and over)."
       - name: disabled_beneficiaries
-        description: "Beneficiaries enrolled due to disability."
+        description: "Beneficiaries entitled by disability (under 65)."
       - name: male_beneficiaries
         description: "Male beneficiaries."
       - name: female_beneficiaries
         description: "Female beneficiaries."
+      - name: dual_eligible_beneficiaries
+        description: "Beneficiaries eligible for both Medicare and Medicaid."
+      - name: part_d_beneficiaries
+        description: "Beneficiaries with Part D prescription drug coverage."
       - name: ma_penetration_rate
-        description: "Medicare Advantage beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
-        tests:
+        description: "Medicare Advantage share of total beneficiaries, in percent, one decimal place."
+        data_tests:
           - dbt_utils.accepted_range:
-              min_value: 0
-              max_value: 100
-      - name: ffs_penetration_rate
-        description: "Fee-for-Service beneficiaries as a percentage of total beneficiaries. Rounded to one decimal place."
-        tests:
+              arguments:
+                min_value: 0
+                max_value: 100
+      - name: original_medicare_rate
+        description: "Original Medicare share of total beneficiaries, in percent, one decimal place."
+        data_tests:
           - dbt_utils.accepted_range:
-              min_value: 0
-              max_value: 100
+              arguments:
+                min_value: 0
+                max_value: 100
