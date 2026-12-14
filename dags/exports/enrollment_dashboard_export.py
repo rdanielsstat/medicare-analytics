@@ -68,16 +68,20 @@ def query_to_dataframe(client, workgroup: str, database: str, sql: str) -> pd.Da
     return pd.DataFrame(rows, columns=columns)
 
 
-COUNTY_SNAPSHOT_SQL = """
-SELECT *
-  FROM dbt_medicare.mart_enrollment_by_county
- WHERE report_date IN (
-        SELECT max(report_date) FROM dbt_medicare.mart_enrollment_by_county GROUP BY year
-        UNION
-        SELECT cast(max(report_date) - interval '1 year' AS date) FROM dbt_medicare.mart_enrollment_by_county
-       )
- ORDER BY report_date, fips_code
-"""
+def snapshot_dates(report_dates: pd.Series) -> list[str]:
+    """The months the dashboard shows: the latest month of each year, plus the
+    month a year before the latest one (for the year-over-year change).
+    Worked out here rather than in SQL so the query is plain on any warehouse."""
+    dates = pd.to_datetime(report_dates).drop_duplicates()
+    keep = set(dates.groupby(dates.dt.year).max())
+    keep.add(dates.max() - pd.DateOffset(years=1))
+    return sorted(d.strftime("%Y-%m-%d") for d in keep)
+
+
+def county_snapshot_sql(dates: list[str]) -> str:
+    in_list = ", ".join(f"'{d}'" for d in dates)  # YYYY-MM-DD strings from snapshot_dates
+    return (f"SELECT * FROM dbt_medicare.mart_enrollment_by_county "
+            f"WHERE report_date IN ({in_list}) ORDER BY report_date, fips_code")
 
 
 def upload_to_s3(s3_client, df: pd.DataFrame, bucket: str, key: str) -> None:
@@ -119,18 +123,24 @@ def export_marts_to_s3(**context) -> None:
             "description": "enrollment by state",
         },
         {
-            # Only the months the dashboard shows: the latest month of each
-            # year, plus the month a year before the latest one for the
-            # year-over-year change. That keeps the file near 5 MB instead of
-            # half a million rows.
-            "sql": COUNTY_SNAPSHOT_SQL,
+            # Only the months the dashboard shows (see snapshot_dates), taken
+            # from the state export's dates. That keeps the file near 5 MB
+            # instead of half a million rows.
+            "sql": None,
             "key": "exports/mart_enrollment_by_county/enrollment_by_county.csv",
             "description": "enrollment by county",
         },
     ]
 
+    by_state = None
     for export in exports:
-        df = query_to_dataframe(redshift, workgroup, database, export["sql"])
+        sql = export["sql"] or county_snapshot_sql(snapshot_dates(by_state["report_date"]))
+        try:
+            df = query_to_dataframe(redshift, workgroup, database, sql)
+        except Exception as exc:
+            raise RuntimeError(f"export of {export['description']} failed: {exc}") from exc
+        if export["key"].endswith("enrollment_by_state.csv"):
+            by_state = df
         if df.empty:
             # Never replace the dashboard's data with an empty file
             raise ValueError(f"{export['description']} query returned no rows; not overwriting {export['key']}")

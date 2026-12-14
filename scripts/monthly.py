@@ -509,6 +509,10 @@ def run(month: str, timeout_h: float = 6) -> None:
                     log(f"--- last lines of {task} log ---\n" + "\n".join(lines[-40:]))
                 except (requests.RequestException, KeyError, ValueError) as exc:
                     log(f"(could not read the {task} log: {exc})")
+        if seen.get("export_dashboard") == "failed":
+            # That task only triggers and waits for the export DAG; the real
+            # error is in the export DAG's own log.
+            report_export(api, failed_logs=True)
         raise SystemExit(f"pipeline run {run_id} ended in state {state!r}")
     log("pipeline succeeded")
     report_export(api)
@@ -521,8 +525,9 @@ def run(month: str, timeout_h: float = 6) -> None:
     fetch(strict=True)
 
 
-def report_export(api: Airflow) -> None:
-    """Show the export DAG's run (it is triggered by the pipeline's last task)."""
+def report_export(api: Airflow, failed_logs: bool = False) -> None:
+    """Show the export DAG's run (it is triggered by the pipeline's last task).
+    With failed_logs, print the end of each failed task's log as well."""
     runs = f"/dags/{EXPORT_DAG}/dagRuns"
     try:
         found = api.get(runs, params={"order_by": "-run_after", "limit": 1})["dag_runs"]
@@ -533,9 +538,12 @@ def report_export(api: Airflow) -> None:
         log(f"{EXPORT_DAG} run {run_id}: {state}")
         for ti in api.get(f"{runs}/{run_id}/taskInstances")["task_instances"]:
             log(f"  {ti['task_id']}: {ti['state']}")
-            for line in api.task_log(EXPORT_DAG, run_id, ti["task_id"], max(1, ti["try_number"])):
+            lines = api.task_log(EXPORT_DAG, run_id, ti["task_id"], max(1, ti["try_number"]))
+            for line in lines:
                 if "Exported" in line:
                     log("    " + line.split(None, 1)[-1].strip())
+            if failed_logs and ti["state"] == "failed":
+                log(f"--- last lines of {EXPORT_DAG}.{ti['task_id']} log ---\n" + "\n".join(lines[-40:]))
     except (requests.RequestException, KeyError, ValueError) as exc:
         log(f"(could not read {EXPORT_DAG} details: {exc})")
 

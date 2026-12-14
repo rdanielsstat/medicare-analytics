@@ -52,17 +52,6 @@ TERRITORIES = ["AS", "GU", "MP", "PR", "VI"]
 # GeoJSON keyed by five-digit FIPS code. Includes Connecticut's planning regions.
 COUNTY_GEOJSON = Path(__file__).resolve().parent / "geo" / "us_counties_2024.geojson"
 COUNTY_KEY = "exports/mart_enrollment_by_county/enrollment_by_county.csv"
-# Same filter as the export DAG: the latest month of each year, plus the month a
-# year before the latest one
-COUNTY_SNAPSHOT_SQL = """
-SELECT *
-  FROM dbt_medicare.mart_enrollment_by_county
- WHERE report_date IN (
-        SELECT max(report_date) FROM dbt_medicare.mart_enrollment_by_county GROUP BY year
-        UNION
-        SELECT cast(max(report_date) - interval '1 year' AS date) FROM dbt_medicare.mart_enrollment_by_county
-       )
-"""
 
 COUNT_COLUMNS = [
     "total_beneficiaries", "original_medicare_beneficiaries", "medicare_advantage_beneficiaries",
@@ -118,11 +107,22 @@ def load_by_state() -> pd.DataFrame:
     return load("mart_enrollment_by_state", "exports/mart_enrollment_by_state/enrollment_by_state.csv")
 
 
+def snapshot_dates(report_dates: pd.Series) -> list[str]:
+    """Same months as the export DAG: the latest month of each year, plus the
+    month a year before the latest one."""
+    dates = pd.to_datetime(report_dates).drop_duplicates()
+    keep = set(dates.groupby(dates.dt.year).max())
+    keep.add(dates.max() - pd.DateOffset(years=1))
+    return sorted(d.strftime("%Y-%m-%d") for d in keep)
+
+
 @st.cache_data(ttl="1h")
-def load_by_county() -> pd.DataFrame | None:
+def load_by_county(state_dates: tuple) -> pd.DataFrame | None:
     """County snapshots, or None until the first run that exports them."""
+    in_list = ", ".join(f"'{d}'" for d in snapshot_dates(pd.Series(state_dates)))
+    sql = f"SELECT * FROM dbt_medicare.mart_enrollment_by_county WHERE report_date IN ({in_list})"
     try:
-        df = load("mart_enrollment_by_county", COUNTY_KEY, COUNTY_SNAPSHOT_SQL)
+        df = load("mart_enrollment_by_county", COUNTY_KEY, sql)
     except Exception:  # noqa: BLE001  (missing export or table)
         return None
     df["fips_code"] = df["fips_code"].astype(str).str.zfill(5)
@@ -323,7 +323,7 @@ else:
 # Row 3: counties in one state
 # -----------------------------
 st.subheader("Counties")
-by_county = load_by_county()
+by_county = load_by_county(tuple(by_state["report_date"].drop_duplicates()))
 if by_county is None or snapshot_date not in set(by_county["report_date"]):
     st.info("County data appears after the next monthly pipeline run.")
 else:
