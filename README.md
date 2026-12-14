@@ -35,7 +35,7 @@ This project automates that work. Airflow downloads the data from the CMS API as
 
 The Redshift Serverless workgroup is private to its VPC (`publicly_accessible = false`). The Airflow EC2 instance connects to it over the private endpoint, and the warehouse is never reachable from the internet.
 
-The AWS environment is ephemeral. Each monthly run builds it from scratch and destroys it afterwards. A GitHub Actions workflow checks every week for a new CMS release and runs the batch when one appears; the same run works from a laptop with one command. Between runs, AWS holds only the S3 bucket with the three CSV files the dashboard reads (plus the OpenTofu state) and the IAM role the workflow signs in with. Teardown is automatic and verified, and it runs even when the pipeline fails.
+The AWS environment is ephemeral. Each monthly run builds it from scratch and destroys it afterwards, and the teardown runs and is verified even when the pipeline fails. A GitHub Actions workflow checks every Monday for a new CMS release and starts the run when there is one. The same run can be started from a laptop with `make aws-monthly`. Between runs, AWS holds only the S3 bucket with the dashboard's three CSV files and the OpenTofu state, and the IAM role the workflow signs in with.
 
 ## Architecture
 
@@ -43,6 +43,7 @@ The AWS environment is ephemeral. Each monthly run builds it from scratch and de
 
 ```mermaid
 flowchart LR
+    S([GitHub Actions, weekly<br/>or make aws-monthly]) -. builds the stack, triggers DAG1 .-> B
     A([CMS public API]) --> B
 
     subgraph DAG1 ["DAG: medicare_enrollment_pipeline_redshift"]
@@ -241,7 +242,7 @@ Eight-task Airflow DAG (`medicare_enrollment_pipeline_redshift`):
 - Writes three files to the persistent dashboard bucket:
   - `exports/mart_enrollment_national/enrollment_national.csv`, every month
   - `exports/mart_enrollment_by_state/enrollment_by_state.csv`, every month
-  - `exports/mart_enrollment_by_county/enrollment_by_county.csv`, only the months the dashboard shows (the latest month of each year, plus the month a year before the latest), about 48,000 rows instead of half a million
+  - `exports/mart_enrollment_by_county/enrollment_by_county.csv`, only the months the dashboard shows: the latest month of each year, plus the month a year before the latest. That is about 48,000 rows instead of more than half a million. The months are picked in Python from the state export, so the query itself is a plain `IN` list.
 
 The dashboard reads these files and never connects to Redshift.
 
@@ -314,12 +315,14 @@ This writes `index.html`, `catalog.json` and `manifest.json` into `docs/` and se
 
 The infrastructure is split into two OpenTofu stacks with separate state. Both keep their state in the dashboard bucket under `tfstate/`, with S3 lock files, so a run from a laptop and one from GitHub Actions see the same state and cannot overlap.
 
-**Persistent stack (`infra/persistent/`):** what survives between runs, all of it free or close to it:
+**Persistent stack (`infra/persistent/`):** what survives between runs. None of it costs more than a few cents a month.
 
 - The dashboard bucket, with `prevent_destroy` and versioning suspended. It holds the three export CSV files and the OpenTofu state, and nothing else.
-- The `medicare-analytics-github-actions` role the monthly workflow assumes (`iam_github.tf`). It trusts the account's GitHub OIDC provider, which the stack reads but does not own, since an account has only one and other projects may share it (`iam_github.tf` shows the one-time command if your account has none). Only the `main` branch of this repository can assume it. It can manage resources whose names start with `medicare-analytics-` and is denied any change to itself.
+- The `medicare-analytics-github-actions` IAM role (`iam_github.tf`), which the monthly workflow assumes. Only workflows on this repository's `main` branch can assume it. It can manage resources whose names start with `medicare-analytics-`, and it cannot change itself.
 
-Apply it with `make aws-persistent` (safe to repeat).
+The role trusts the account's GitHub OIDC provider. An AWS account has only one, often shared by several projects, so the stack reads it rather than creating it. If your account has none, `iam_github.tf` has the one-line command to create it.
+
+Apply the stack with `make aws-persistent`. It is safe to run again.
 
 **Ephemeral stack (`infra/`):** everything a run needs, created at the start of each run and destroyed at the end.
 
@@ -347,7 +350,7 @@ GitHub Actions runs three jobs on every push and pull request (`.github/workflow
 **dbt:**
 
 - Starts a PostgreSQL 17 service container
-- Creates the raw table with the same DDL code the DAGs use and loads `.github/fixtures/medicare_monthly_enrollment_sample.csv` (42 real rows covering national, state, territory, unknown and foreign codes, suppressed counts, and counties, plus an "Unknown" county row of the kind the county mart leaves out)
+- Creates the raw table with the same DDL code the DAGs use and loads `.github/fixtures/medicare_monthly_enrollment_sample.csv`. It has 42 real rows (national, state, territory, unknown and foreign codes, suppressed counts, counties) and one "Unknown" county row of the kind the county mart leaves out.
 - Installs the same pinned dbt set as the Airflow image (`requirements-dbt.txt`) and runs `dbt deps`
 - Runs `dbt build --target dev`, which builds every model and runs all 39 tests
 
@@ -368,6 +371,8 @@ The dashboard is deployed on Streamlit Community Cloud. It reads the three CSV e
 ![Streamlit 1](docs/images/streamlit_dashboard1.png)
 ![Streamlit 2](docs/images/streamlit_dashboard2.png)
 ![Streamlit 3](docs/images/streamlit_dashboard3.png)
+
+<sub>Screenshots predate the Counties section.</sub>
 
 ## Local Setup
 
@@ -435,6 +440,8 @@ make up                     # Build and start the local services
 make down                   # Stop the local services
 make logs                   # Follow the service logs
 make restart                # Stop, rebuild and start
+make rebuild                # Rebuild the image from scratch and start
+make down-v                 # Stop and delete the volumes (local Postgres data)
 make trigger MONTH=2026-08  # Run the local pipeline (default: latest CMS month)
 make dbt-build              # dbt build against local Postgres
 make dbt-docs               # Regenerate docs/ and preview it
@@ -446,25 +453,27 @@ make pgadmin                # Open pgAdmin
 
 ## Cloud Deployment (AWS)
 
-The AWS run is one command, `scripts/monthly.py`, run either from your machine or on a schedule by GitHub Actions. After `tofu apply`, the EC2 instance installs pinned tooling, clones this repository, writes its own `.env` from OpenTofu values, builds the image and starts Airflow (`infra/bootstrap.sh.tftpl`). There is no SSH session or manual setup on the server.
+`scripts/monthly.py` runs the whole AWS batch. You can start it from your machine with `make aws-monthly`, and GitHub Actions starts it on a schedule. After `tofu apply`, the EC2 instance installs pinned tooling, clones this repository, writes its own `.env` from OpenTofu values, builds the image and starts Airflow (`infra/bootstrap.sh.tftpl`). There is no SSH session or manual setup on the server.
 
 ### Prerequisites (one time)
 
 - AWS CLI configured (`~/.aws/credentials`) with an admin or infrastructure user, OpenTofu 1.12 and `uv`
 - The public half of your EC2 key on disk (`ssh-keygen -y -f your-key.pem > your-key.pub`)
 - `infra/terraform.tfvars`, created from `infra/terraform.tfvars.example`
-- Both stacks keep their state in S3. If you have local state from before that change, move it once, before anything else (answer `yes` to the copy prompt):
+- The persistent stack: `make aws-persistent`
+
+Both stacks keep their state in the dashboard bucket. The bucket name is written into the `backend "s3"` blocks of `infra/main.tf` and `infra/persistent/main.tf`, so a fork using a different bucket changes it there.
+
+If you ran this project before the state moved to S3, move your local state first, before `make aws-persistent`. Answer `yes` when asked to copy it:
 
 ```bash
 tofu -chdir=infra/persistent init -migrate-state
 tofu -chdir=infra init -migrate-state
 ```
 
-- The persistent stack: `make aws-persistent`
-
 ### Monthly run
 
-CMS usually publishes a new month in the middle of the following month. To load it:
+CMS adds a month to the dataset about once a month, covering enrollment from roughly four months earlier. The scheduled workflow picks it up on its own (see [Automating the monthly run](#automating-the-monthly-run)). To run it by hand instead:
 
 **1. Push the code you want to run.** The EC2 instance clones `git_ref` (default `main`) from GitHub.
 
@@ -481,7 +490,7 @@ The command runs these steps in order:
 1. **Preflight** (`make aws-preflight`, changes nothing) — checks the OpenTofu version and both stacks' S3 state, AWS credentials, `terraform.tfvars`, your IP against `allowed_ssh_cidr`, that the persistent stack owns the dashboard bucket, that nothing is left from the last run, that local code matches `origin/main`, and that the month is the latest CMS month and not already on the dashboard
 2. **Up** — `tofu apply` of the ephemeral stack
 3. **Wait** — polls Airflow until it is healthy and the DAG has loaded (about 10 minutes)
-4. **Run** — triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log
+4. **Run** — triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log, and the export DAG's log if the export failed
 5. **Fetch** — copies the new parquet into `data/raw/enrollment/YYYY-MM/`; files in that folder are only ever added, never overwritten or deleted
 6. **Down** — runs even if an earlier step failed or you press Ctrl-C: saves any raw data not yet copied, runs `tofu destroy`, removes anything in the dashboard bucket other than the CSV files and the OpenTofu state, then verifies that no EC2 instance, Elastic IP, volume, key pair, VPC, security group, Redshift workgroup, namespace or snapshot, IAM role (other than the GitHub Actions role), other project bucket, or resource tagged `Project=medicare-analytics` remains
 
@@ -508,16 +517,18 @@ While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -
 
 ![Airflow Redshift](docs/images/airflow_redshift.png)
 
+<sub>Screenshot from the Airflow 2 UI; the project now runs Airflow 3.</sub>
+
 ### Automating the monthly run
 
-`.github/workflows/monthly.yml` runs every Monday. It checks whether CMS has published a month the dashboard does not have yet, and stops there if not, so most weeks it creates nothing. When there is a new month it runs `scripts/monthly.py all`, the same as `make aws-monthly`, and a final step runs `down` again whatever happened, so a cancelled job still tears down.
+`.github/workflows/monthly.yml` runs every Monday. It first checks whether CMS has published a month the dashboard does not have. Most weeks there is none, and the job ends without creating anything. When there is one, it runs `scripts/monthly.py all`, the same as `make aws-monthly`. A last step runs `down` again whatever happened, so a failed or cancelled job still tears down.
 
 - **No stored AWS keys.** The workflow signs in with GitHub's OIDC token and assumes the `medicare-analytics-github-actions` role from the persistent stack.
 - **Throwaway credentials.** Each run generates random Redshift and Airflow passwords and a new SSH key, and opens port 8080 and SSH only to the runner's IP. All of it is destroyed with the stack.
 - **Raw data.** The runner has no copy of `data/raw/enrollment`, so the new parquet is saved as a workflow artifact for 90 days, with the run logs as a second artifact. `make sync-raw` (needs the `gh` CLI) adds any you do not have to your local master folder, never overwriting.
-- **One run at a time.** The workflow does not overlap with itself, and the S3 state lock and preflight stop a laptop run while a scheduled one is in progress.
+- **One run at a time.** The workflow never overlaps with itself, and the S3 state lock and preflight stop a laptop run while a scheduled one is in progress.
 
-Setup, once:
+Setup, once: apply the persistent stack, then give GitHub the role's ARN.
 
 ```bash
 make aws-persistent
@@ -533,7 +544,7 @@ To run it by hand, use **Run workflow** on the Actions tab, or:
 gh workflow run monthly.yml -f force=true
 ```
 
-The `down` choice in the same form only tears down and verifies. GitHub turns off scheduled workflows in a repository with no activity for 60 days; re-enable it from the Actions tab if that happens.
+The form also has a `command` choice: `down` only tears down and verifies, which is useful after a run that was cut off. GitHub turns off scheduled workflows in a repository with no activity for 60 days. If that happens, turn it back on from the Actions tab.
 
 ### Troubleshooting
 
@@ -542,21 +553,23 @@ Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-
 | Problem | What to do |
 |---------|------------|
 | Preflight: IP outside `allowed_ssh_cidr` | Your public IP changed. Set `allowed_ssh_cidr = "<your ip>/32"` in `terraform.tfvars` as the message says. |
-| Preflight: AWS not clean | A previous run did not finish teardown. Run `make aws-down`, then start again. If it names a `.tflock` file, check the Actions tab for a run in progress first. |
+| Preflight: AWS not clean | A previous run did not finish teardown. Run `make aws-down`, then start again. |
+| Preflight: OpenTofu lock held | Another run is in progress; check the Actions tab. If none is, a run crashed while holding the lock: `tofu -chdir=infra force-unlock <lock id>`. |
 | Preflight: `tofu init` failed | Local state from before the move to S3. Run the two `init -migrate-state` commands under Prerequisites. |
 | Preflight: local code differs from `origin/main` | Commit and push. The instance runs what is on GitHub, not your working copy. |
 | Preflight: month already on the dashboard | Add `FORCE=1` if you mean to rerun it. |
 | `make aws-wait` times out | It prints the instance's console output. The full bootstrap log is `/var/log/medicare-bootstrap.log` on the instance (`ssh -i <your key> ec2-user@<ec2_public_ip>`). Usual causes are a failed image build or a GitHub clone problem. |
-| A task fails | `make aws-run` prints the task log, and teardown runs anyway. Fix the code, push, and run `make aws-monthly` again. The environment is never patched in place. |
+| A task fails | The run prints the task log (for `export_dashboard`, the export DAG's log too), and teardown runs anyway. Fix the code, push, and run again. The environment is never patched in place. |
 | `validate_raw_data` fails on the month | CMS has not finished publishing that month, or the month is wrong. Check the dataset page and the `MONTH` you passed. |
 | `validate_raw_data` fails on columns | CMS changed the file layout. Update `EXPECTED_COLUMNS` in `src/ingestion/cms_enrollment.py` and the source documentation in dbt. |
 | Teardown stops before destroying the staging bucket | The raw parquet could not be copied locally (disk space, network). Fix it and run `make aws-down`, or use `DESTROY_ANYWAY=1`. |
 | `make aws-verify` reports leftovers | Run `make aws-down` again. It is safe to repeat and verifies at the end. |
 | Laptop closed or the run was interrupted | Run `make aws-down`. The EC2 instance also terminates itself after `max_instance_hours` (default 8). |
 | Dashboard errors after a push | Streamlit Cloud redeploys on push, but the CSV files only change on the next AWS run. If the code expects new columns, run `make aws-monthly FORCE=1`. |
-| Workflow fails at "configure-aws-credentials" | The `AWS_DEPLOY_ROLE_ARN` variable is missing, or the run is not on `main`. See Automating the monthly run. |
+| Workflow fails at "configure-aws-credentials" | The `AWS_DEPLOY_ROLE_ARN` repository variable is missing, the run is not on `main`, or the account has no GitHub OIDC provider. See Automating the monthly run. |
+| Workflow failed and you want its logs | Download the `run-logs-*` artifact from the run's page. It has the same log files a laptop run writes. |
 | Local: DAG missing in the UI | `docker compose -f docker-compose.yml -f docker-compose.local.yml exec airflow-scheduler airflow dags list-import-errors` |
-| Local: port 5432 or 8080 in use | Stop the other service, or change `POSTGRES_PORT` in `.env`. |
+| Local: port 5432 or 8080 in use | Stop the other service. The Postgres port can also be changed with `POSTGRES_PORT` in `.env`. |
 
 ## Environment Variables and Secrets
 
@@ -573,7 +586,7 @@ Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-
 | OpenTofu and `make aws-*` | `~/.aws/credentials` default profile                 | IAM admin or infrastructure user             |
 | Monthly workflow          | GitHub OIDC token                                    | `medicare-analytics-github-actions` role     |
 | Streamlit dashboard       | Streamlit secrets (cloud) or `.env` (local)          | `streamlit-dashboard` IAM user, S3 read-only |
-| Airflow on EC2            | EC2 instance profile                                 | IAM role from instance metadata              |
+| Airflow on EC2            | EC2 instance profile                                 | `medicare-analytics-ec2-airflow-role`        |
 
 ## Notebooks
 
