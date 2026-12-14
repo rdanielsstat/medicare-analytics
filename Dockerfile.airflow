@@ -7,8 +7,8 @@
 # (logs, downloads, dbt target/) lives inside the image or in named volumes.
 # -----------------------------------------------------------------------------
 
-# Pinned: Airflow and Python version. Bump deliberately.
-FROM apache/airflow:2.9.0-python3.12
+# Pinned Airflow and Python versions; the tag also fixes the provider versions
+FROM apache/airflow:3.4.1-python3.12
 
 # dbt gets its own virtualenv so its dependencies can never clash with
 # Airflow's. Only the `dbt` command is exposed on PATH.

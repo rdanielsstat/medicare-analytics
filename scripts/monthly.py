@@ -1,5 +1,6 @@
 """
-scripts/monthly.py: run the monthly AWS batch end to end from your Mac.
+scripts/monthly.py: run the monthly AWS batch end to end, from your Mac or
+from GitHub Actions (.github/workflows/monthly.yml).
 
     uv run python scripts/monthly.py all --month 2026-08   # what `make aws-monthly` runs
 
@@ -10,17 +11,21 @@ Subcommands (each also has a make target, see the Makefile):
     run        trigger the pipeline DAG via the REST API, wait, fetch raw data
     fetch      copy raw parquet from the staging bucket to data/raw/enrollment
     down       fetch, tofu destroy, purge the dashboard bucket, verify
-    verify     confirm nothing but the dashboard bucket and its 2 CSVs exists
-    all        preflight, up, wait, run, and ALWAYS down (even on error/Ctrl-C)
+    verify     confirm nothing is left but what infra/persistent keeps
+    purge      delete everything in the dashboard bucket except what it keeps
+    all        preflight, up, wait, run, and ALWAYS down (even on error/Ctrl-C);
+               with --if-new it stops early when the dashboard is up to date
+    sync-raw   add raw parquet saved by GitHub Actions runs to data/raw/enrollment
 
 Every invocation writes its full output (including all tofu output) to
 logs/aws-runs/<timestamp>-<command>[-<month>].log and prints the path at the
 end. The screen shows a condensed view; the log file has everything.
 
-The dashboard bucket (infra/persistent) is the only AWS resource that survives
-a run, and it may contain only the two export CSVs. The local folder
-data/raw/enrollment is the master copy of the raw data: this script only ever
-adds files to it, never deletes or overwrites them.
+Between runs AWS holds only what infra/persistent manages: the dashboard
+bucket with the three export CSVs and the OpenTofu state (tfstate/), and the
+IAM role GitHub Actions assumes. The local folder data/raw/enrollment is the
+master copy of the raw data: this script only ever adds files to it, never
+deletes or overwrites them.
 """
 from __future__ import annotations
 
@@ -30,6 +35,7 @@ import io
 import ipaddress
 import json
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -52,7 +58,19 @@ DEFAULT_DASHBOARD_BUCKET = "medicare-analytics-raw-rdaniels"
 EXPORT_KEYS = {
     "exports/mart_enrollment_national/enrollment_national.csv",
     "exports/mart_enrollment_by_state/enrollment_by_state.csv",
+    "exports/mart_enrollment_by_county/enrollment_by_county.csv",
 }
+# The dashboard cannot start without these; the county file is optional (the
+# county section waits for it), so a missing one only warns.
+REQUIRED_EXPORT_KEYS = {
+    "exports/mart_enrollment_national/enrollment_national.csv",
+    "exports/mart_enrollment_by_state/enrollment_by_state.csv",
+}
+# OpenTofu state of both stacks (backend "s3" blocks); kept like the CSVs
+STATE_PREFIX = "tfstate/"
+# Persistent IAM from infra/persistent/iam_github.tf; survives every run
+PERSISTENT_IAM_ROLES = {"medicare-analytics-github-actions"}
+WORKFLOW = "monthly.yml"
 PIPELINE_DAG = "medicare_enrollment_pipeline_redshift"
 EXPORT_DAG = "medicare_dashboard_export"
 LOG_DIR = ROOT / "logs" / "aws-runs"
@@ -202,6 +220,11 @@ def dashboard_latest_month(bucket: str) -> str | None:
     return max(r["report_date"] for r in rows)[:7] if rows else None
 
 
+def kept(key: str) -> bool:
+    """Objects that belong in the dashboard bucket between runs."""
+    return key in EXPORT_KEYS or key.startswith(STATE_PREFIX)
+
+
 def master_months() -> list[str]:
     return sorted(p.parent.name for p in MASTER_DIR.glob("*/medicare_monthly_enrollment_*.parquet"))
 
@@ -271,6 +294,16 @@ def preflight(month: str | None, force: bool = False) -> str:
         if not missing and not obsolete:
             ok("terraform.tfvars")
 
+    # both stacks read their state from s3://<dashboard bucket>/tfstate/
+    for stack in (PERSISTENT, INFRA):
+        res = tofu("init", "-input=false", "-no-color", cwd=stack, check=False)
+        if res.returncode != 0:
+            rel = stack.relative_to(ROOT)
+            hint = (f"run `tofu -chdir={rel} init -migrate-state` once to move local state to S3"
+                    if "migrate" in res.stdout + res.stderr or "Backend" in res.stdout + res.stderr
+                    else (res.stderr or res.stdout).strip()[-400:])
+            problems.append(f"tofu init failed in {rel}: {hint}")
+
     # persistent stack owns the dashboard bucket
     if "aws_s3_bucket.dashboard" not in tofu_state(PERSISTENT):
         problems.append("dashboard bucket is not in the persistent stack's state: "
@@ -284,7 +317,7 @@ def preflight(month: str | None, force: bool = False) -> str:
         problems.append("AWS is not clean from the last run (run `make aws-down`):\n      - "
                         + "\n      - ".join(leftovers))
     else:
-        ok("AWS is clean (only the dashboard bucket and its 2 CSVs)")
+        ok("AWS is clean (only the dashboard bucket, its CSVs and state, and the GitHub Actions role)")
 
     # the EC2 instance clones from GitHub, so local code must be pushed
     ref = tfvars.get("git_ref", "main")
@@ -336,6 +369,57 @@ def preflight(month: str | None, force: bool = False) -> str:
 
 
 # ---------------------------------------------------------------------------
+# Airflow REST API v2 (token auth)
+# ---------------------------------------------------------------------------
+class Airflow:
+    """Minimal Airflow 3 REST API client: logs in for a JWT and renews it on 401."""
+
+    def __init__(self, url: str, password: str, user: str = "admin"):
+        self.url, self.user, self.password, self.token = url.rstrip("/"), user, password, None
+
+    def _login(self) -> None:
+        resp = requests.post(f"{self.url}/auth/token", json={"username": self.user, "password": self.password},
+                             timeout=30)
+        resp.raise_for_status()
+        self.token = resp.json()["access_token"]
+
+    def request(self, method: str, path: str, **kwargs) -> requests.Response:
+        for attempt in (1, 2):
+            if not self.token:
+                self._login()
+            resp = requests.request(method, f"{self.url}/api/v2{path}", timeout=60,
+                                    headers={"Authorization": f"Bearer {self.token}"}, **kwargs)
+            if resp.status_code == 401 and attempt == 1:
+                self.token = None
+                continue
+            return resp
+        return resp
+
+    def get(self, path: str, **kwargs) -> dict:
+        resp = self.request("GET", path, **kwargs)
+        resp.raise_for_status()
+        return resp.json()
+
+    def health(self) -> dict:
+        return requests.get(f"{self.url}/api/v2/monitor/health", timeout=10).json()
+
+    def task_log(self, dag_id: str, run_id: str, task_id: str, try_number: int) -> list[str]:
+        """Task log as plain lines (the v2 endpoint returns structured JSON events)."""
+        data = self.get(f"/dags/{dag_id}/dagRuns/{run_id}/taskInstances/{task_id}/logs/{try_number}",
+                        params={"full_content": "true"})
+        lines = []
+        for event in data.get("content", []):
+            if isinstance(event, str):
+                lines.append(event)
+                continue
+            text = str(event.get("event", ""))
+            for err in event.get("error_detail") or []:
+                text += f"\n  {err.get('exc_type')}: {err.get('exc_value')}"
+            lines.append(f"{event.get('level', ''):<7} {text}" if event.get("level") else text)
+        return lines
+
+
+# ---------------------------------------------------------------------------
 # up / wait
 # ---------------------------------------------------------------------------
 def up() -> None:
@@ -356,15 +440,15 @@ def wait_ready(timeout_min: int = 30) -> None:
     out = tofu_outputs()
     if not out:
         raise SystemExit("ephemeral stack has no outputs: run `make aws-up` first")
-    url, pw, instance = out["airflow_ui_url"], out["airflow_admin_password"], out["ec2_instance_id"]
+    url, instance = out["airflow_ui_url"], out["ec2_instance_id"]
+    api = Airflow(url, out["airflow_admin_password"])
     log(f"waiting for Airflow at {url} (instance {instance}); bootstrap takes ~10 min")
     deadline = time.monotonic() + timeout_min * 60
     while time.monotonic() < deadline:
         try:
-            health = requests.get(f"{url}/health", timeout=10).json()
-            dag = requests.get(f"{url}/api/v1/dags/{PIPELINE_DAG}", auth=("admin", pw), timeout=10)
-            if (health["metadatabase"]["status"] == "healthy"
-                    and health["scheduler"]["status"] == "healthy" and dag.status_code == 200):
+            health = api.health()
+            ready = all(health[c]["status"] == "healthy" for c in ("metadatabase", "scheduler", "dag_processor"))
+            if ready and api.request("GET", f"/dags/{PIPELINE_DAG}").status_code == 200:
                 log("Airflow is up and the pipeline DAG is loaded")
                 return
         except (requests.RequestException, KeyError, ValueError):
@@ -381,11 +465,12 @@ def wait_ready(timeout_min: int = 30) -> None:
 # ---------------------------------------------------------------------------
 def run(month: str, timeout_h: float = 6) -> None:
     out = tofu_outputs()
-    url, auth = out["airflow_ui_url"], ("admin", out["airflow_admin_password"])
-    api = f"{url}/api/v1/dags/{PIPELINE_DAG}/dagRuns"
+    url = out["airflow_ui_url"]
+    api = Airflow(url, out["airflow_admin_password"])
+    runs = f"/dags/{PIPELINE_DAG}/dagRuns"
     run_id = f"monthly__{month}__{datetime.now(UTC):%Y%m%dT%H%M%S}"
-    resp = requests.post(api, auth=auth, timeout=30,
-                         json={"dag_run_id": run_id, "conf": {"release_month": month}})
+    resp = api.request("POST", runs, json={"dag_run_id": run_id, "logical_date": None,
+                                           "conf": {"release_month": month}})
     resp.raise_for_status()
     log(f"triggered {PIPELINE_DAG} run {run_id}; watch it at {url}")
 
@@ -396,8 +481,8 @@ def run(month: str, timeout_h: float = 6) -> None:
     while time.monotonic() < deadline:
         time.sleep(30)
         try:
-            state = requests.get(f"{api}/{run_id}", auth=auth, timeout=30).json()["state"]
-            tis = requests.get(f"{api}/{run_id}/taskInstances", auth=auth, timeout=30).json()["task_instances"]
+            state = api.get(f"{runs}/{run_id}")["state"]
+            tis = api.get(f"{runs}/{run_id}/taskInstances")["task_instances"]
         except (requests.RequestException, KeyError, ValueError) as exc:
             log(f"(poll error, retrying: {exc})")
             continue
@@ -409,16 +494,18 @@ def run(month: str, timeout_h: float = 6) -> None:
             break
     if state != "success":
         for task, st in seen.items():
-            if st in ("failed", "upstream_failed"):
+            if st == "failed":
                 tri = max([1] + [t["try_number"] for t in tis if t["task_id"] == task])
-                logs = requests.get(f"{api}/{run_id}/taskInstances/{task}/logs/{tri}", auth=auth, timeout=60,
-                                    headers={"Accept": "text/plain"})
-                log(f"--- last lines of {task} log ---\n" + "\n".join(logs.content.decode("utf-8", "replace").splitlines()[-40:]))
+                try:
+                    lines = api.task_log(PIPELINE_DAG, run_id, task, tri)
+                    log(f"--- last lines of {task} log ---\n" + "\n".join(lines[-40:]))
+                except (requests.RequestException, KeyError, ValueError) as exc:
+                    log(f"(could not read the {task} log: {exc})")
         raise SystemExit(f"pipeline run {run_id} ended in state {state!r}")
     log("pipeline succeeded")
-    report_export(url, auth)
+    report_export(api)
 
-    # Independent check from your Mac: the dashboard data really has the new month
+    # Independent check from this machine: the dashboard data really has the new month
     latest = dashboard_latest_month(dashboard_bucket())
     if latest != month:
         raise SystemExit(f"dashboard CSV runs through {latest}, expected {month}: the export did not update it")
@@ -426,27 +513,21 @@ def run(month: str, timeout_h: float = 6) -> None:
     fetch(strict=True)
 
 
-def report_export(url: str, auth: tuple[str, str]) -> None:
-    # Task logs are decoded as UTF-8 explicitly: Airflow sends no charset, so
-    # requests would guess Latin-1 and garble characters like the → arrow.
+def report_export(api: Airflow) -> None:
     """Show the export DAG's run (it is triggered by the pipeline's last task)."""
-    api = f"{url}/api/v1/dags/{EXPORT_DAG}/dagRuns"
+    runs = f"/dags/{EXPORT_DAG}/dagRuns"
     try:
-        runs = requests.get(api, auth=auth, timeout=30,
-                            params={"order_by": "-execution_date", "limit": 1}).json()["dag_runs"]
-        if not runs:
+        found = api.get(runs, params={"order_by": "-run_after", "limit": 1})["dag_runs"]
+        if not found:
             log(f"{EXPORT_DAG}: no run found")
             return
-        run_id, state = runs[0]["dag_run_id"], runs[0]["state"]
+        run_id, state = found[0]["dag_run_id"], found[0]["state"]
         log(f"{EXPORT_DAG} run {run_id}: {state}")
-        tis = requests.get(f"{api}/{run_id}/taskInstances", auth=auth, timeout=30).json()["task_instances"]
-        for ti in tis:
+        for ti in api.get(f"{runs}/{run_id}/taskInstances")["task_instances"]:
             log(f"  {ti['task_id']}: {ti['state']}")
-            text = requests.get(f"{api}/{run_id}/taskInstances/{ti['task_id']}/logs/{max(1, ti['try_number'])}",
-                                auth=auth, timeout=60, headers={"Accept": "text/plain"}).content.decode("utf-8", "replace")
-            for line in text.splitlines():
+            for line in api.task_log(EXPORT_DAG, run_id, ti["task_id"], max(1, ti["try_number"])):
                 if "Exported" in line:
-                    log("    " + line.split(" - ", 1)[-1].strip())
+                    log("    " + line.split(None, 1)[-1].strip())
     except (requests.RequestException, KeyError, ValueError) as exc:
         log(f"(could not read {EXPORT_DAG} details: {exc})")
 
@@ -496,18 +577,72 @@ def fetch(strict: bool = False) -> list[str]:
     return failures
 
 
+def sync_raw() -> list[str]:
+    """Add raw parquet saved by GitHub Actions runs (artifacts named
+    raw-enrollment-*) to the master folder. Never overwrites or deletes."""
+    import tempfile
+    import zipfile
+
+    listing = sh(["gh", "api", "--paginate", "repos/{owner}/{repo}/actions/artifacts?per_page=100",
+                  "--jq", '.artifacts[] | select(.name | startswith("raw-enrollment-")) '
+                          '| select(.expired | not) | "\\(.id) \\(.name)"'], check=False)
+    if listing.returncode != 0:
+        raise SystemExit(f"gh could not list artifacts (is gh installed and logged in?): {listing.stderr.strip()}")
+    added = []
+    for line in listing.stdout.split("\n"):
+        if not line.strip():
+            continue
+        art_id, name = line.split(" ", 1)
+        with tempfile.TemporaryDirectory() as tmp:
+            zpath = Path(tmp) / "artifact.zip"
+            with zpath.open("wb") as fh:
+                dl = subprocess.run(["gh", "api", f"repos/{{owner}}/{{repo}}/actions/artifacts/{art_id}/zip"],
+                                    cwd=ROOT, stdout=fh, stderr=subprocess.PIPE, text=False)
+            if dl.returncode != 0:
+                log(f"sync-raw: could not download {name}: {dl.stderr.decode().strip()}")
+                continue
+            with zipfile.ZipFile(zpath) as zf:
+                for member in zf.namelist():
+                    m = re.search(r"medicare_monthly_enrollment_(\d{4}-\d{2})\.parquet$", member)
+                    if not m:
+                        continue
+                    dest = MASTER_DIR / m.group(1) / Path(member).name
+                    if dest.exists():
+                        log(f"sync-raw: {dest.relative_to(ROOT)} already present ({name})")
+                        continue
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    part = dest.with_suffix(".parquet.part")
+                    with zf.open(member) as src, part.open("wb") as out:
+                        shutil.copyfileobj(src, out)
+                    part.rename(dest)
+                    added.append(m.group(1))
+                    log(f"sync-raw: saved {dest.relative_to(ROOT)} from {name}")
+    log(f"sync-raw: {len(added)} new month(s) added" + (f": {', '.join(added)}" if added else ""))
+    return added
+
+
+def nothing_new() -> bool:
+    """True when the dashboard already has CMS's latest month (scheduled runs stop here)."""
+    cms, dash = cms_latest_month(), dashboard_latest_month(dashboard_bucket())
+    if dash and cms <= dash:
+        log(f"CMS latest month is {cms} and the dashboard already has it; nothing to do")
+        return True
+    log(f"CMS has {cms}; dashboard has {dash}: running")
+    return False
+
+
 # ---------------------------------------------------------------------------
 # down / purge / verify
 # ---------------------------------------------------------------------------
 def purge_dashboard_bucket() -> None:
-    """Delete everything in the dashboard bucket except the current 2 CSVs."""
+    """Delete everything in the dashboard bucket except the current CSVs and the tofu state."""
     bucket = dashboard_bucket()
     assert bucket == DEFAULT_DASHBOARD_BUCKET or bucket.startswith(f"{PROJECT}-"), bucket
     s3 = boto3.client("s3", region_name=REGION)
     doomed = []
     for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
         for v in page.get("Versions", []):
-            if not (v["IsLatest"] and v["Key"] in EXPORT_KEYS):
+            if not (v["IsLatest"] and kept(v["Key"])):
                 doomed.append({"Key": v["Key"], "VersionId": v["VersionId"]})
         for d in page.get("DeleteMarkers", []):
             doomed.append({"Key": d["Key"], "VersionId": d["VersionId"]})
@@ -598,7 +733,8 @@ def verify(quiet: bool = False) -> list[str]:
 
     iam = boto3.client("iam")
     for page in iam.get_paginator("list_roles").paginate():
-        problems += [f"IAM role {r['RoleName']}" for r in page["Roles"] if r["RoleName"].startswith(PROJECT)]
+        problems += [f"IAM role {r['RoleName']}" for r in page["Roles"]
+                     if r["RoleName"].startswith(PROJECT) and r["RoleName"] not in PERSISTENT_IAM_ROLES]
     for page in iam.get_paginator("list_instance_profiles").paginate():
         problems += [f"IAM instance profile {p['InstanceProfileName']}" for p in page["InstanceProfiles"]
                      if p["InstanceProfileName"].startswith(PROJECT)]
@@ -610,18 +746,25 @@ def verify(quiet: bool = False) -> list[str]:
     status = s3.get_bucket_versioning(Bucket=bucket).get("Status", "Disabled")
     if status == "Enabled":
         problems.append(f"versioning is Enabled on s3://{bucket} (expected Suspended)")
-    current, extra = set(), 0
+    current, extra = set(), []
     for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
         for v in page.get("Versions", []):
-            if v["IsLatest"] and v["Key"] in EXPORT_KEYS:
+            if v["IsLatest"] and kept(v["Key"]):
                 current.add(v["Key"])
             else:
-                extra += 1
-        extra += len(page.get("DeleteMarkers", []))
+                extra.append(v["Key"])
+        extra += [d["Key"] for d in page.get("DeleteMarkers", [])]
+    if any(k.endswith(".tflock") for k in current):
+        problems.append(f"s3://{bucket} has an OpenTofu lock file: another run is in progress, "
+                        "or one crashed (then: tofu force-unlock)")
     if extra:
-        problems.append(f"s3://{bucket} holds {extra} object versions/markers beyond the 2 export CSVs")
-    for key in EXPORT_KEYS - current:
+        problems.append(f"s3://{bucket} holds {len(extra)} object versions/markers beyond the export CSVs "
+                        f"and tofu state, e.g. {sorted(set(extra))[:3]}")
+    for key in REQUIRED_EXPORT_KEYS - current:
         problems.append(f"s3://{bucket}/{key} is MISSING: the dashboard will break")
+    if not quiet:
+        for key in EXPORT_KEYS - REQUIRED_EXPORT_KEYS - current:
+            log(f"note: s3://{bucket}/{key} is not there yet; the next run creates it")
 
     # catch-all: anything else still tagged with the project. The tagging API
     # keeps listing deleted resources for up to an hour, so each hit is checked
@@ -630,7 +773,8 @@ def verify(quiet: bool = False) -> list[str]:
     for page in tagging.get_paginator("get_resources").paginate(TagFilters=[{"Key": "Project", "Values": [PROJECT]}]):
         for res in page["ResourceTagMappingList"]:
             arn = res["ResourceARN"]
-            if arn == f"arn:aws:s3:::{bucket}" or any(arn.split("/")[-1] in p for p in problems):
+            persistent = any(t["Key"] == "Lifecycle" and t["Value"] == "persistent" for t in res.get("Tags", []))
+            if persistent or arn == f"arn:aws:s3:::{bucket}" or any(arn.split("/")[-1] in p for p in problems):
                 continue
             if still_exists(arn):
                 problems.append(f"tagged resource {arn}")
@@ -639,7 +783,9 @@ def verify(quiet: bool = False) -> list[str]:
         if problems:
             log("VERIFY FAILED, still present:\n  - " + "\n  - ".join(problems))
         else:
-            log(f"verify: clean. Only s3://{bucket} with {len(current)} export CSVs remains.")
+            csvs = len(current & EXPORT_KEYS)
+            log(f"verify: clean. Only s3://{bucket} ({csvs} export CSVs and the tofu state) "
+                "and the GitHub Actions role remain.")
     return problems
 
 
@@ -675,10 +821,12 @@ def down(force: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["preflight", "up", "wait", "run", "fetch", "down", "verify",
-                                            "purge", "all"])
+                                            "purge", "all", "sync-raw"])
     parser.add_argument("--month", help="release month YYYY-MM (default: latest published by CMS)")
     parser.add_argument("--force", action="store_true",
                         help="preflight/all: allow rerunning a month the dashboard already has")
+    parser.add_argument("--if-new", action="store_true",
+                        help="all: exit quietly (success) when the dashboard already has the latest CMS month")
     parser.add_argument("--destroy-even-if-fetch-fails", action="store_true",
                         help="down/all: destroy even if the raw parquet could not be saved locally")
     args = parser.parse_args()
@@ -728,7 +876,11 @@ def dispatch(cmd: str, args: argparse.Namespace) -> None:
             raise SystemExit("verify found leftovers")
     elif cmd == "down":
         down(args.destroy_even_if_fetch_fails)
+    elif cmd == "sync-raw":
+        sync_raw()
     elif cmd == "all":
+        if args.if_new and not args.force and nothing_new():
+            return
         month = preflight(args.month, args.force)
         try:
             up()

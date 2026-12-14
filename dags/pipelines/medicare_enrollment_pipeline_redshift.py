@@ -39,11 +39,10 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import boto3
-from airflow import DAG
-from airflow.models import Variable
-from airflow.operators.bash import BashOperator
-from airflow.operators.python import PythonOperator
-from airflow.operators.trigger_dagrun import TriggerDagRunOperator
+from airflow.providers.standard.operators.bash import BashOperator
+from airflow.providers.standard.operators.python import PythonOperator
+from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
+from airflow.sdk import DAG, Variable
 
 from src.ingestion.cms_enrollment import download_parquet, table_ddl, validate_parquet
 

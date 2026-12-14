@@ -8,7 +8,7 @@
 locals {
   # Non-generated settings for the instance's .env. Values are single-quoted
   # so docker compose does not interpolate `$` inside them. Secrets that only
-  # need to exist on the box (Postgres password, Fernet key, webserver secret)
+  # need to exist on the box (Postgres password, Fernet key, API secret)
   # are generated at boot instead.
   env_file = join("\n", [
     "POSTGRES_USER='airflow'",

@@ -65,10 +65,15 @@ aws-down:
 aws-verify:
 	$(MONTHLY) verify
 
-# One-time (and safe to repeat): adopt the dashboard bucket into the
-# persistent stack. Never destroyed.
+# Pull raw parquet saved by GitHub Actions runs into data/raw/enrollment (add-only; needs gh)
+sync-raw:
+	$(MONTHLY) sync-raw
+
+# The persistent stack: dashboard bucket, state location, GitHub Actions role.
+# Safe to repeat; never destroyed. Prints the role ARN for the AWS_DEPLOY_ROLE_ARN variable.
 aws-persistent:
 	tofu -chdir=infra/persistent init -input=false && tofu -chdir=infra/persistent apply
+	@tofu -chdir=infra/persistent output -raw github_actions_role_arn && echo
 
 # Print the newest Amazon Linux 2023 AMI, to bump ec2_ami_id deliberately
 aws-latest-ami:
@@ -103,5 +108,5 @@ airflow:
 	open http://localhost:8080
 
 .PHONY: up down down-v restart rebuild logs trigger aws-monthly aws-preflight aws-up aws-wait aws-run \
-	aws-fetch aws-down aws-verify aws-persistent aws-latest-ami dbt-build dbt-docs streamlit \
+	aws-fetch aws-down aws-verify sync-raw aws-persistent aws-latest-ami dbt-build dbt-docs streamlit \
 	streamlit-local pgadmin airflow

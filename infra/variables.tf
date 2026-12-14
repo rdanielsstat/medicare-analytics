@@ -45,10 +45,13 @@ variable "redshift_database_name" {
   default     = "medicare_db"
 }
 
+# 4 RPU is the smallest Redshift Serverless allows (it supports up to 32 TB of
+# managed storage). Billing is per second of query time, so a smaller base
+# lowers the hourly rate; this workload just runs a little longer.
 variable "redshift_base_capacity" {
-  description = "Base RPU capacity for Redshift Serverless"
+  description = "Base RPU capacity for Redshift Serverless (minimum 4)"
   type        = number
-  default     = 32
+  default     = 4
 }
 
 # -------------------------

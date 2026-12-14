@@ -133,3 +133,66 @@ models:
               arguments:
                 min_value: 0
                 max_value: 100
+
+  - name: mart_enrollment_by_county
+    description: >
+      Medicare enrollment by county or county equivalent, one row per county per month
+      since January 2013. Connecticut reports by its nine planning regions from 2022.
+      Excludes CMS's per-state unknown county rows (FIPS codes ending in 999). Feeds the
+      dashboard's county drill-down. Counts suppressed by CMS (1 to 10 beneficiaries) are
+      null, and so is the rate computed from them.
+    data_tests:
+      - dbt_utils.unique_combination_of_columns:
+          arguments:
+            combination_of_columns: [report_date, fips_code]
+    columns:
+      - name: report_date
+        description: "First day of the enrollment month."
+        data_tests:
+          - not_null
+      - name: year
+        description: "Calendar year of enrollment."
+        data_tests:
+          - not_null
+      - name: month
+        description: "Month name."
+        data_tests:
+          - not_null
+      - name: state
+        description: "Two-letter state or territory abbreviation."
+        data_tests:
+          - not_null
+      - name: state_name
+        description: "State or territory name."
+      - name: county
+        description: "County or county-equivalent name."
+        data_tests:
+          - not_null
+      - name: fips_code
+        description: "Five-digit county FIPS code (state code followed by county code)."
+        data_tests:
+          - not_null
+      - name: total_beneficiaries
+        description: "All Medicare beneficiaries in the county that month."
+      - name: original_medicare_beneficiaries
+        description: "Beneficiaries in Original Medicare (fee-for-service)."
+      - name: medicare_advantage_beneficiaries
+        description: "Beneficiaries in Medicare Advantage and other health plans."
+      - name: dual_eligible_beneficiaries
+        description: "Beneficiaries eligible for both Medicare and Medicaid."
+      - name: part_d_beneficiaries
+        description: "Beneficiaries with Part D prescription drug coverage."
+      - name: ma_penetration_rate
+        description: "Medicare Advantage share of total beneficiaries, in percent, one decimal place."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 100
+      - name: original_medicare_rate
+        description: "Original Medicare share of total beneficiaries, in percent, one decimal place."
+        data_tests:
+          - dbt_utils.accepted_range:
+              arguments:
+                min_value: 0
+                max_value: 100

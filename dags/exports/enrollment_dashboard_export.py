@@ -1,9 +1,16 @@
-from datetime import datetime, timedelta
+"""
+dags/exports/enrollment_dashboard_export.py
+
+Exports the dashboard's three CSV files from the Redshift marts to the
+persistent dashboard bucket. Triggered by the last task of
+medicare_enrollment_pipeline_redshift; it has no schedule of its own.
+"""
 import logging
+from datetime import datetime, timedelta
+
 import pandas as pd
-from airflow import DAG
-from airflow.operators.python import PythonOperator
-from airflow.models import Variable
+from airflow.providers.standard.operators.python import PythonOperator
+from airflow.sdk import DAG, Variable
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +68,18 @@ def query_to_dataframe(client, workgroup: str, database: str, sql: str) -> pd.Da
     return pd.DataFrame(rows, columns=columns)
 
 
+COUNTY_SNAPSHOT_SQL = """
+SELECT *
+  FROM dbt_medicare.mart_enrollment_by_county
+ WHERE report_date IN (
+        SELECT max(report_date) FROM dbt_medicare.mart_enrollment_by_county GROUP BY year
+        UNION
+        SELECT cast(max(report_date) - interval '1 year' AS date) FROM dbt_medicare.mart_enrollment_by_county
+       )
+ ORDER BY report_date, fips_code
+"""
+
+
 def upload_to_s3(s3_client, df: pd.DataFrame, bucket: str, key: str) -> None:
     """Upload a DataFrame to S3 as CSV."""
     import io
@@ -79,6 +98,7 @@ def export_marts_to_s3(**context) -> None:
     import boto3
 
     workgroup = get_var("REDSHIFT_WORKGROUP", "medicare-analytics-workgroup")
+    database = get_var("REDSHIFT_DATABASE", "medicare_db")
     region = get_var("AWS_REGION", "us-east-1")
     bucket = get_var("S3_DASHBOARD_BUCKET")
     if not bucket:
@@ -98,20 +118,29 @@ def export_marts_to_s3(**context) -> None:
             "key": "exports/mart_enrollment_by_state/enrollment_by_state.csv",
             "description": "enrollment by state",
         },
+        {
+            # Only the months the dashboard shows: the latest month of each
+            # year, plus the month a year before the latest one for the
+            # year-over-year change. That keeps the file near 5 MB instead of
+            # half a million rows.
+            "sql": COUNTY_SNAPSHOT_SQL,
+            "key": "exports/mart_enrollment_by_county/enrollment_by_county.csv",
+            "description": "enrollment by county",
+        },
     ]
 
     for export in exports:
-        df = query_to_dataframe(redshift, workgroup, "medicare_db", export["sql"])
+        df = query_to_dataframe(redshift, workgroup, database, export["sql"])
         if df.empty:
             # Never replace the dashboard's data with an empty file
             raise ValueError(f"{export['description']} query returned no rows; not overwriting {export['key']}")
         upload_to_s3(s3, df, bucket, export["key"])
-        logger.info(f"Exported {len(df)} rows → s3://{bucket}/{export['key']}")
+        logger.info("Exported %d rows → s3://%s/%s", len(df), bucket, export["key"])
 
 
 with DAG(
     dag_id="medicare_dashboard_export",
-    description="Export Medicare mart tables from Redshift to S3 for dashboard consumption",
+    description="Export the dashboard CSV files from the Redshift marts to S3",
     start_date=datetime(2025, 1, 1),
     schedule=None,  # triggered by the export_dashboard task of medicare_enrollment_pipeline_redshift
     catchup=False,

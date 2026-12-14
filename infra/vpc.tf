@@ -108,7 +108,7 @@ resource "aws_security_group" "airflow_ec2" {
     cidr_blocks = [var.allowed_ssh_cidr]
   }
 
-  # Airflow webserver
+  # Airflow UI and REST API
   ingress {
     from_port   = 8080
     to_port     = 8080

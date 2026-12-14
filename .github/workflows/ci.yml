@@ -65,8 +65,9 @@ jobs:
         run: pip install -r requirements-dbt.txt pandas pyarrow requests
 
       - name: Create the raw table from the shared DDL and load the sample
-        # 42 real CMS rows: national months for 2025-2026, a few states (including
-        # suppressed counts) and two counties. See .github/fixtures/.
+        # 42 real CMS rows (national months for 2025-2026, a few states including
+        # suppressed counts, two counties) plus an "Unknown" county row shaped like
+        # the ones CMS adds per state. See .github/fixtures/
         run: |
           python -c "from src.ingestion.cms_enrollment import table_ddl; print(table_ddl('public', 'medicare_monthly_enrollment'))" | psql -v ON_ERROR_STOP=1
           psql -v ON_ERROR_STOP=1 -c "\copy public.medicare_monthly_enrollment FROM '.github/fixtures/medicare_monthly_enrollment_sample.csv' WITH (FORMAT csv, HEADER true)"

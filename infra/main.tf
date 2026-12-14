@@ -3,12 +3,22 @@
 #
 #   make aws-monthly MONTH=YYYY-MM   # apply -> run -> fetch -> destroy -> verify
 #
-# The only AWS resource that outlives a run is the dashboard bucket, managed
-# separately in ./persistent. It is referenced here as a data source and never
+# What outlives a run is managed separately in ./persistent: the dashboard
+# bucket (which also holds the OpenTofu state) and the GitHub Actions role. It is referenced here as a data source and never
 # created or destroyed by this stack.
 # -----------------------------------------------------------------------------
 terraform {
   required_version = "~> 1.12.0"
+
+  # State lives in the dashboard bucket so a run from this machine and one
+  # from GitHub Actions share it; the lock file stops them overlapping.
+  backend "s3" {
+    bucket       = "medicare-analytics-raw-rdaniels"
+    key          = "tfstate/ephemeral.tfstate"
+    region       = "us-east-1"
+    encrypt      = true
+    use_lockfile = true
+  }
 
   required_providers {
     aws = {

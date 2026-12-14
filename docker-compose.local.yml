@@ -25,7 +25,10 @@ services:
   airflow-scheduler:
     <<: *local-mounts
 
-  airflow-webserver:
+  airflow-dag-processor:
+    <<: *local-mounts
+
+  airflow-apiserver:
     <<: *local-mounts
 
   pgadmin:

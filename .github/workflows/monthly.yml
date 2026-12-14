@@ -1,0 +1,113 @@
+name: Monthly AWS run
+
+# Checks weekly whether CMS has published a new month. When it has, this runs
+# the same thing as `make aws-monthly`: build the ephemeral AWS stack, run the
+# Redshift pipeline, refresh the dashboard CSVs in S3, then destroy everything
+# and verify. Nothing is created when the dashboard is already up to date.
+#
+# One-time setup (see README, "Automating the monthly run"):
+#   make aws-persistent                                   # creates the OIDC role
+#   gh variable set AWS_DEPLOY_ROLE_ARN --body <role arn>
+#
+# The raw parquet of each run is kept as an artifact for 90 days; `make
+# sync-raw` adds it to data/raw/enrollment on your machine.
+
+on:
+  schedule:
+    - cron: "17 14 * * 1" # Mondays 14:17 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Rerun even if the dashboard already has the latest month"
+        type: boolean
+        default: false
+      command:
+        description: "all = full run; down = tear down and verify only"
+        type: choice
+        options: [all, down]
+        default: all
+
+# One run at a time; never cancel a run that is mid-teardown
+concurrency:
+  group: monthly-aws-run
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write # OIDC sign-in to AWS
+
+jobs:
+  monthly:
+    name: Monthly run
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      AWS_REGION: us-east-1
+      AWS_DEFAULT_REGION: us-east-1
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+
+      - uses: opentofu/setup-opentofu@v2
+        with:
+          tofu_version: 1.12.6
+          tofu_wrapper: false
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          role-duration-seconds: 14400
+
+      # Throwaway credentials for this run only: random passwords, a fresh SSH
+      # key, and access to the instance from this runner's IP alone. The run
+      # destroys everything that uses them.
+      - name: Write terraform.tfvars for this run
+        run: |
+          gen() { uv run --no-project python -c "import secrets,string as s; a=s.ascii_letters+s.digits; print('Aa1'+''.join(secrets.choice(a) for _ in range(29)))"; }
+          redshift_pw=$(gen); airflow_pw=$(gen)
+          echo "::add-mask::$redshift_pw"; echo "::add-mask::$airflow_pw"
+          ssh-keygen -q -t ed25519 -N "" -f "$RUNNER_TEMP/run_key"
+          ip=$(curl -fsS https://checkip.amazonaws.com)
+          cat > infra/terraform.tfvars <<EOF
+          redshift_admin_username = "medicare_admin"
+          redshift_admin_password = "$redshift_pw"
+          airflow_admin_password  = "$airflow_pw"
+          ssh_public_key_path     = "$RUNNER_TEMP/run_key.pub"
+          allowed_ssh_cidr        = "$ip/32"
+          EOF
+
+      - name: Run
+        run: |
+          if [ "${{ inputs.command || 'all' }}" = down ]; then
+            uv run python scripts/monthly.py down
+          else
+            uv run python scripts/monthly.py all --if-new ${{ inputs.force && '--force' || '' }}
+          fi
+
+      # Safety net: `all` already tears down in a finally block; this covers a
+      # cancelled job or a crashed runner process. Idempotent when clean.
+      - name: Tear down and verify
+        if: always()
+        run: uv run python scripts/monthly.py down
+
+      - name: Keep the raw parquet
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: raw-enrollment-${{ github.run_id }}
+          path: data/raw/enrollment/*/*.parquet
+          if-no-files-found: ignore
+          retention-days: 90
+          compression-level: 0 # parquet is already compressed
+
+      - name: Keep the run logs
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-logs-${{ github.run_id }}
+          path: logs/aws-runs/
+          if-no-files-found: ignore
+          retention-days: 90

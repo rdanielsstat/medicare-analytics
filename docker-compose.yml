@@ -13,15 +13,21 @@ x-airflow-common: &airflow-common
   image: medicare-airflow:local
   environment:
     AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__AUTH_MANAGER: airflow.providers.fab.auth_manager.fab_auth_manager.FabAuthManager
     AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
     AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY}
-    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    # One secret signs UI sessions and the JWTs the components and the REST
+    # API use; it must be the same in every Airflow container.
+    AIRFLOW__API__SECRET_KEY: ${AIRFLOW_SECRET_KEY}
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_SECRET_KEY}
+    # Task processes report back to the API server (Airflow 3 Task SDK)
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://airflow-apiserver:8080/execution/
+    AIRFLOW__API__WORKERS: "2"
     AIRFLOW__CORE__LOAD_EXAMPLES: "False"
     # Every DAG is schedule=None, so unpaused-by-default never runs anything
     # on its own; it only means a triggered run starts instead of sitting queued.
     AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
-    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
-    AIRFLOW__WEBSERVER__SHOW_TRIGGER_FORM_IF_NO_PARAMS: "True"
+    # Silences thousands of SyntaxWarnings from third-party packages in the image
     PYTHONWARNINGS: "ignore::SyntaxWarning"
     AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
     POSTGRES_USER: ${POSTGRES_USER}
@@ -70,7 +76,7 @@ services:
     restart: unless-stopped
 
   # -------------------------
-  # Airflow — DB migrate + admin user (runs once and exits)
+  # Airflow: database migration, admin user, connection (runs once and exits)
   # -------------------------
   airflow-init:
     <<: *airflow-common
@@ -91,7 +97,7 @@ services:
           --conn-schema "$$POSTGRES_DB" --conn-port 5432 || true
 
   # -------------------------
-  # Airflow — Scheduler
+  # Airflow: scheduler (runs tasks with the LocalExecutor)
   # -------------------------
   airflow-scheduler:
     <<: *airflow-common
@@ -105,11 +111,25 @@ services:
     restart: unless-stopped
 
   # -------------------------
-  # Airflow — Webserver (UI + REST API on 8080)
+  # Airflow: DAG processor (parses the DAG files)
   # -------------------------
-  airflow-webserver:
+  airflow-dag-processor:
     <<: *airflow-common
-    container_name: airflow_webserver
+    container_name: airflow_dag_processor
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    command: airflow dag-processor
+    restart: unless-stopped
+
+  # -------------------------
+  # Airflow: API server (UI, REST API v2 and the task execution API on 8080)
+  # -------------------------
+  airflow-apiserver:
+    <<: *airflow-common
+    container_name: airflow_apiserver
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -117,7 +137,13 @@ services:
         condition: service_healthy
     ports:
       - "8080:8080"
-    command: airflow webserver
+    command: airflow api-server
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
     restart: unless-stopped
 
 volumes:

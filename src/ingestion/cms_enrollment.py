@@ -362,7 +362,8 @@ def load_postgres(conn, parquet_path: Path | str, schema: str = "public",
                   table: str = "medicare_monthly_enrollment", batch_rows: int = 100_000) -> int:
     """Full reload of a parquet file into Postgres: create the table if needed,
     truncate it, then stream the file in with COPY, all in one transaction.
-    `conn` is a psycopg2 connection. Returns the number of rows loaded."""
+    `conn` is a psycopg2 or psycopg 3 connection (Airflow 3's PostgresHook
+    returns psycopg 3 when it is installed). Returns the number of rows loaded."""
     import pyarrow.parquet as pq
 
     pf = pq.ParquetFile(parquet_path)
@@ -380,7 +381,11 @@ def load_postgres(conn, parquet_path: Path | str, schema: str = "public",
                 buf = io.StringIO()
                 batch.to_pandas().to_csv(buf, index=False, header=False)
                 buf.seek(0)
-                cur.copy_expert(copy_sql, buf)
+                if hasattr(cur, "copy_expert"):  # psycopg2
+                    cur.copy_expert(copy_sql, buf)
+                else:  # psycopg 3
+                    with cur.copy(copy_sql) as copy:
+                        copy.write(buf.getvalue())
                 loaded += batch.num_rows
             cur.execute(f"SELECT COUNT(*) FROM {schema}.{table};")
             in_table = cur.fetchone()[0]

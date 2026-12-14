@@ -1,15 +1,16 @@
 """
 U.S. Medicare enrollment dashboard.
 
-Reads the two dbt marts, either from the CSV exports in S3 (Streamlit Community
-Cloud, or locally with S3 settings in .env) or straight from the local Postgres
-warehouse. DASHBOARD_DATA_SOURCE=s3|postgres chooses; by default it is s3 when
+Reads the three dbt marts (national, state, county), either from the CSV
+exports in S3 (Streamlit Community Cloud, or locally with S3 settings in .env)
+or straight from the local Postgres warehouse. DASHBOARD_DATA_SOURCE=s3|postgres chooses; by default it is s3 when
 S3_BUCKET is set and postgres otherwise.
 
     make streamlit           # S3 exports
     make streamlit-local     # local Postgres marts
 """
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -47,6 +48,21 @@ CMS_URL = ("https://data.cms.gov/summary-statistics-on-beneficiary-enrollment/"
            "medicare-and-medicaid-reports/medicare-monthly-enrollment")
 
 TERRITORIES = ["AS", "GU", "MP", "PR", "VI"]
+# Census Bureau 2024 county boundaries (cb_2024_us_county_20m), simplified to
+# GeoJSON keyed by five-digit FIPS code. Includes Connecticut's planning regions.
+COUNTY_GEOJSON = Path(__file__).resolve().parent / "geo" / "us_counties_2024.geojson"
+COUNTY_KEY = "exports/mart_enrollment_by_county/enrollment_by_county.csv"
+# Same filter as the export DAG: the latest month of each year, plus the month a
+# year before the latest one
+COUNTY_SNAPSHOT_SQL = """
+SELECT *
+  FROM dbt_medicare.mart_enrollment_by_county
+ WHERE report_date IN (
+        SELECT max(report_date) FROM dbt_medicare.mart_enrollment_by_county GROUP BY year
+        UNION
+        SELECT cast(max(report_date) - interval '1 year' AS date) FROM dbt_medicare.mart_enrollment_by_county
+       )
+"""
 
 COUNT_COLUMNS = [
     "total_beneficiaries", "original_medicare_beneficiaries", "medicare_advantage_beneficiaries",
@@ -68,18 +84,21 @@ def read_s3_csv(key: str) -> pd.DataFrame:
     return pd.read_csv(io.BytesIO(body))
 
 
-def read_postgres(table: str) -> pd.DataFrame:
+def read_postgres(sql: str) -> pd.DataFrame:
     from sqlalchemy import create_engine
 
     engine = create_engine(
         f"postgresql+psycopg2://{os.getenv('POSTGRES_USER')}:{os.getenv('POSTGRES_PASSWORD')}"
         f"@localhost:{os.getenv('POSTGRES_PORT', '5432')}/{os.getenv('POSTGRES_DB')}"
     )
-    return pd.read_sql(f"SELECT * FROM dbt_medicare.{table}", engine)
+    return pd.read_sql(sql, engine)
 
 
-def load(table: str, s3_key: str) -> pd.DataFrame:
-    df = read_s3_csv(s3_key) if DATA_SOURCE == "s3" else read_postgres(table)
+def load(table: str, s3_key: str, sql: str | None = None) -> pd.DataFrame:
+    if DATA_SOURCE == "s3":
+        df = read_s3_csv(s3_key)
+    else:
+        df = read_postgres(sql or f"SELECT * FROM dbt_medicare.{table}")
     df["report_date"] = pd.to_datetime(df["report_date"])
     for col in COUNT_COLUMNS:
         df[col] = pd.to_numeric(df[col], errors="coerce")
@@ -97,6 +116,22 @@ def load_national() -> pd.DataFrame:
 @st.cache_data(ttl="1h")
 def load_by_state() -> pd.DataFrame:
     return load("mart_enrollment_by_state", "exports/mart_enrollment_by_state/enrollment_by_state.csv")
+
+
+@st.cache_data(ttl="1h")
+def load_by_county() -> pd.DataFrame | None:
+    """County snapshots, or None until the first run that exports them."""
+    try:
+        df = load("mart_enrollment_by_county", COUNTY_KEY, COUNTY_SNAPSHOT_SQL)
+    except Exception:  # noqa: BLE001  (missing export or table)
+        return None
+    df["fips_code"] = df["fips_code"].astype(str).str.zfill(5)
+    return df
+
+
+@st.cache_resource
+def county_shapes() -> dict:
+    return json.loads(COUNTY_GEOJSON.read_text())
 
 
 national = load_national()
@@ -284,10 +319,96 @@ else:
     )
     st.caption(f"As of {snapshot_label}. Blank values are counts CMS suppresses for privacy.")
 
+# -----------------------------
+# Row 3: counties in one state
+# -----------------------------
+st.subheader("Counties")
+by_county = load_by_county()
+if by_county is None or snapshot_date not in set(by_county["report_date"]):
+    st.info("County data appears after the next monthly pipeline run.")
+else:
+    county_now = by_county[by_county["report_date"] == snapshot_date]
+    state_totals = (county_now.groupby(["state", "state_name"], as_index=False)["total_beneficiaries"].sum()
+                    .sort_values("total_beneficiaries", ascending=False))
+    names = dict(zip(state_totals["state"], state_totals["state_name"], strict=True))
+    options = sorted(names, key=lambda code: names[code])
+    pick = st.selectbox("State", options, index=options.index(state_totals["state"].iloc[0]),
+                        format_func=lambda code: names[code])
+
+    counties = county_now[county_now["state"] == pick].copy()
+    county_prior = by_county[(by_county["report_date"] == snapshot_date - pd.DateOffset(years=1))
+                             & (by_county["state"] == pick)]
+    counties = counties.merge(
+        county_prior[["fips_code", "ma_penetration_rate"]].rename(columns={"ma_penetration_rate": "prior_rate"}),
+        on="fips_code",
+        how="left",
+    )
+    counties["rate_change"] = counties["ma_penetration_rate"] - counties["prior_rate"]
+    show_change = measure == "Change from a year earlier" and counties["rate_change"].notna().any()
+
+    col_cmap, col_ctable = st.columns(2)
+    with col_cmap:
+        if show_change:
+            c_color, c_scale, c_mid, c_title = "rate_change", "RdBu_r", 0, "Change (points)"
+            c_span = max(1.0, round(counties["rate_change"].abs().quantile(0.95), 1))
+            c_range = [-c_span, c_span]
+        else:
+            c_color, c_scale, c_mid, c_title, c_range = "ma_penetration_rate", "Blues", None, "MA share (%)", [0, 100]
+        state_fips = counties["fips_code"].str[:2].iloc[0]
+        shapes = county_shapes()
+        shapes = {"type": "FeatureCollection",
+                  "features": [f for f in shapes["features"] if f["id"].startswith(state_fips)]}
+        if shapes["features"]:
+            fig_county = px.choropleth(
+                counties,
+                geojson=shapes,
+                locations="fips_code",
+                color=c_color,
+                color_continuous_scale=c_scale,
+                color_continuous_midpoint=c_mid,
+                range_color=c_range,
+                hover_name="county",
+                custom_data=["ma_penetration_rate", "rate_change", "total_beneficiaries"],
+            )
+            fig_county.update_traces(
+                marker_line_width=0.3,
+                hovertemplate=(
+                    "<b>%{hovertext}</b><br>"
+                    "MA share: %{customdata[0]:.1f}%<br>"
+                    "Change from a year earlier: %{customdata[1]:+.1f} points<br>"
+                    "Beneficiaries: %{customdata[2]:,.0f}<extra></extra>"
+                ),
+            )
+            fig_county.update_geos(fitbounds="locations", visible=False)
+            fig_county.update_layout(coloraxis_colorbar={"title": c_title},
+                                     margin={"t": 10, "b": 0, "l": 0, "r": 0}, height=460)
+            st.plotly_chart(fig_county, width="stretch")
+        else:
+            st.info(f"No county boundaries for {names[pick]}; see the table.")
+    with col_ctable:
+        st.dataframe(
+            counties[["county", "total_beneficiaries", "ma_penetration_rate", "rate_change"]]
+            .sort_values("total_beneficiaries", ascending=False),
+            hide_index=True,
+            width="stretch",
+            height=460,
+            column_config={
+                "county": st.column_config.TextColumn("County"),
+                "total_beneficiaries": st.column_config.NumberColumn("Beneficiaries", format="localized"),
+                "ma_penetration_rate": st.column_config.ProgressColumn("MA share", format="%.1f%%",
+                                                                       min_value=0, max_value=100),
+                "rate_change": st.column_config.NumberColumn("Change (points)", format="%+.1f"),
+            },
+        )
+    st.caption(
+        f"{names[pick]}, {snapshot_label}. The year and measure follow the controls above. "
+        "Blank values are counts CMS suppresses for privacy. Boundaries: U.S. Census Bureau, 2024."
+    )
+
 st.divider()
 
 # -----------------------------
-# Row 3: national trends
+# Row 4: national trends
 # -----------------------------
 st.subheader("National trends since 2013")
 col_line, col_area = st.columns(2)
