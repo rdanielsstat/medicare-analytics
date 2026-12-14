@@ -117,16 +117,22 @@ def snapshot_dates(report_dates: pd.Series) -> list[str]:
 
 
 @st.cache_data(ttl="1h")
-def load_by_county(state_dates: tuple) -> pd.DataFrame | None:
-    """County snapshots, or None until the first run that exports them."""
+def _load_by_county(state_dates: tuple) -> pd.DataFrame:
     in_list = ", ".join(f"'{d}'" for d in snapshot_dates(pd.Series(state_dates)))
     sql = f"SELECT * FROM dbt_medicare.mart_enrollment_by_county WHERE report_date IN ({in_list})"
-    try:
-        df = load("mart_enrollment_by_county", COUNTY_KEY, sql)
-    except Exception:  # noqa: BLE001  (missing export or table)
-        return None
+    df = load("mart_enrollment_by_county", COUNTY_KEY, sql)
     df["fips_code"] = df["fips_code"].astype(str).str.zfill(5)
     return df
+
+
+def load_by_county(state_dates: tuple) -> pd.DataFrame | None:
+    """County snapshots, or None until the first run that exports them. A
+    missing file raises inside the cached loader, so it is never cached and
+    the county section appears as soon as the export exists."""
+    try:
+        return _load_by_county(state_dates)
+    except Exception:  # noqa: BLE001  (missing export or table)
+        return None
 
 
 @st.cache_resource
