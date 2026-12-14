@@ -69,6 +69,11 @@ aws-verify:
 sync-raw:
 	$(MONTHLY) sync-raw
 
+# Rebuild the county boundaries the dashboard maps, from the Census Bureau file.
+# YEAR picks the boundary release (default 2024).
+county-geojson:
+	uv run --with pyshp python scripts/build_county_geojson.py $(if $(YEAR),--year $(YEAR))
+
 # The persistent stack: dashboard bucket, state location, GitHub Actions role.
 # Safe to repeat; never destroyed. Prints the role ARN for the AWS_DEPLOY_ROLE_ARN variable.
 aws-persistent:
@@ -108,5 +113,5 @@ airflow:
 	open http://localhost:8080
 
 .PHONY: up down down-v restart rebuild logs trigger aws-monthly aws-preflight aws-up aws-wait aws-run \
-	aws-fetch aws-down aws-verify sync-raw aws-persistent aws-latest-ami dbt-build dbt-docs streamlit \
+	aws-fetch aws-down aws-verify sync-raw county-geojson aws-persistent aws-latest-ami dbt-build dbt-docs streamlit \
 	streamlit-local pgadmin airflow

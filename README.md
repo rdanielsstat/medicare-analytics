@@ -192,7 +192,9 @@ medicare-analytics/
 │   ├── packages.yml, package-lock.yml                # dbt_utils, pinned
 │   └── README.md
 ├── notebooks/                                        # Exploration and warehouse queries
-├── scripts/monthly.py                                # Monthly AWS run: preflight, up, run, fetch, down, verify, sync-raw
+├── scripts/
+│   ├── build_county_geojson.py                       # Rebuilds the county GeoJSON from the Census file
+│   └── monthly.py                                    # Monthly AWS run: preflight, up, run, fetch, down, verify, sync-raw
 ├── src/
 │   ├── db/init/01_create_airflow_db.sh               # Creates the Airflow metadata database on first start
 │   └── ingestion/cms_enrollment.py                   # CMS download, validation and table DDL, shared by both DAGs
@@ -364,7 +366,7 @@ The dashboard is deployed on Streamlit Community Cloud. It reads the three CSV e
 
 **Medicare Advantage by state:** a map of the states shaded by Medicare Advantage share or by the change in share from a year earlier, with a year slider (each year shows its latest month, so the current year shows the most recent data) and lists of the five highest and lowest states. A toggle switches to a sortable table that includes the territories.
 
-**Counties:** pick a state to see its counties shaded the same way, next to a table sorted by enrollment. The year and measure follow the state controls. County boundaries are the Census Bureau's 2024 cartographic boundary file (`cb_2024_us_county_20m`), simplified to GeoJSON and kept in the repository, so the app makes no network calls for them. The U.S. Virgin Islands have no county boundaries in that file and appear only in the table.
+**Counties:** pick a state to see its counties shaded the same way, next to a table sorted by enrollment. The year and measure follow the state controls. County boundaries are the Census Bureau's 2024 cartographic boundary file (`cb_2024_us_county_20m`), simplified to GeoJSON and kept in the repository, so the app makes no network calls for them. `make county-geojson` rebuilds the file from the Census download and lists any CMS county without a boundary; today that is only the three U.S. Virgin Islands districts, which appear in the table but not on the map.
 
 **National trends:** monthly lines for total, Medicare Advantage and Original Medicare enrollment since 2013, and a stacked area chart of each program's share, marked at the month Medicare Advantage passed 50%.
 
@@ -447,6 +449,7 @@ make dbt-build              # dbt build against local Postgres
 make dbt-docs               # Regenerate docs/ and preview it
 make streamlit-local        # Dashboard from local Postgres
 make streamlit              # Dashboard from the S3 exports
+make county-geojson         # Rebuild the county boundaries from the Census file
 make airflow                # Open the Airflow UI
 make pgadmin                # Open pgAdmin
 ```
