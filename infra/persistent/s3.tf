@@ -43,7 +43,9 @@ resource "aws_s3_bucket_public_access_block" "dashboard" {
 }
 
 # Versioning is suspended so overwriting the monthly CSVs does not pile up
-# hidden old versions. scripts/teardown.py purges any that remain.
+# hidden old versions (a bucket that was ever versioned cannot go back to
+# unversioned). scripts/monthly.py purges any that remain. Deletes still leave
+# delete markers, including one each time OpenTofu releases its state lock.
 resource "aws_s3_bucket_versioning" "dashboard" {
   bucket = aws_s3_bucket.dashboard.id
 
@@ -52,8 +54,9 @@ resource "aws_s3_bucket_versioning" "dashboard" {
   }
 }
 
-# Backstop only: the teardown script already purges everything except the two
-# current CSVs. This catches anything that slips through.
+# Backstop only: scripts/monthly.py already purges everything except the
+# current CSVs and the OpenTofu state. This catches anything that slips through,
+# including lock delete markers left by OpenTofu commands run between batches.
 resource "aws_s3_bucket_lifecycle_configuration" "dashboard" {
   bucket = aws_s3_bucket.dashboard.id
 

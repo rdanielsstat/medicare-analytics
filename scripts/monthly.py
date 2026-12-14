@@ -66,8 +66,16 @@ REQUIRED_EXPORT_KEYS = {
     "exports/mart_enrollment_national/enrollment_national.csv",
     "exports/mart_enrollment_by_state/enrollment_by_state.csv",
 }
-# OpenTofu state of both stacks (backend "s3" blocks); kept like the CSVs
-STATE_PREFIX = "tfstate/"
+# OpenTofu state of both stacks (backend "s3" blocks in infra/ and
+# infra/persistent/); kept like the CSVs
+STATE_KEYS = {"tfstate/ephemeral.tfstate", "tfstate/persistent.tfstate"}
+# OpenTofu's S3 lock (use_lockfile): it writes <state>.tflock to take the lock
+# and deletes it to release it. The bucket's versioning is Suspended (it can
+# never return to unversioned), so each release leaves a delete marker on the
+# lock key. A marker there means "lock released"; purge removes it and the
+# bucket's lifecycle rule would too. A lock object that exists means a run
+# holds the lock.
+LOCK_KEYS = {f"{key}.tflock" for key in STATE_KEYS}
 # Persistent IAM from infra/persistent/iam_github.tf; survives every run
 PERSISTENT_IAM_ROLES = {"medicare-analytics-github-actions"}
 WORKFLOW = "monthly.yml"
@@ -221,8 +229,8 @@ def dashboard_latest_month(bucket: str) -> str | None:
 
 
 def kept(key: str) -> bool:
-    """Objects that belong in the dashboard bucket between runs."""
-    return key in EXPORT_KEYS or key.startswith(STATE_PREFIX)
+    """Objects purge must never delete: the CSVs, the state, and a lock that is held."""
+    return key in EXPORT_KEYS or key in STATE_KEYS or key in LOCK_KEYS
 
 
 def master_months() -> list[str]:
@@ -746,20 +754,31 @@ def verify(quiet: bool = False) -> list[str]:
     status = s3.get_bucket_versioning(Bucket=bucket).get("Status", "Disabled")
     if status == "Enabled":
         problems.append(f"versioning is Enabled on s3://{bucket} (expected Suspended)")
-    current, extra = set(), []
+    current, extra, versioned, markers = set(), [], set(), []
     for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
         for v in page.get("Versions", []):
+            versioned.add(v["Key"])
             if v["IsLatest"] and kept(v["Key"]):
                 current.add(v["Key"])
             else:
                 extra.append(v["Key"])
-        extra += [d["Key"] for d in page.get("DeleteMarkers", [])]
-    if any(k.endswith(".tflock") for k in current):
-        problems.append(f"s3://{bucket} has an OpenTofu lock file: another run is in progress, "
-                        "or one crashed (then: tofu force-unlock)")
+        markers += page.get("DeleteMarkers", [])
+    released = 0
+    for d in markers:
+        # A released lock: the only thing under a lock key is its delete marker
+        if d["Key"] in LOCK_KEYS and d["IsLatest"] and d["Key"] not in versioned:
+            released += 1
+        else:
+            extra.append(d["Key"])
+    held = sorted(current & LOCK_KEYS)
+    if held:
+        problems.append(f"OpenTofu lock held ({', '.join(held)}): another run is in progress "
+                        "(check the Actions tab), or one crashed (then: tofu force-unlock)")
     if extra:
         problems.append(f"s3://{bucket} holds {len(extra)} object versions/markers beyond the export CSVs "
                         f"and tofu state, e.g. {sorted(set(extra))[:3]}")
+    if released and not quiet:
+        log(f"note: {released} released OpenTofu lock marker(s) in s3://{bucket}; the next purge removes them")
     for key in REQUIRED_EXPORT_KEYS - current:
         problems.append(f"s3://{bucket}/{key} is MISSING: the dashboard will break")
     if not quiet:
