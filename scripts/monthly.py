@@ -16,6 +16,8 @@ Subcommands (each also has a make target, see the Makefile):
     all        preflight, up, wait, run, and ALWAYS down (even on error/Ctrl-C);
                with --if-new it stops early when the dashboard is up to date
     sync-raw   add raw parquet saved by GitHub Actions runs to data/raw/enrollment
+    readme     set the README's "Pipeline last run" line (`all` does this itself
+               after a successful run; the workflow then commits it)
 
 Every invocation writes its full output (including all tofu output) to
 logs/aws-runs/<timestamp>-<command>[-<month>].log and prints the path at the
@@ -34,6 +36,7 @@ import csv
 import io
 import ipaddress
 import json
+import os
 import re
 import shutil
 import signal
@@ -82,6 +85,8 @@ WORKFLOW = "monthly.yml"
 PIPELINE_DAG = "medicare_enrollment_pipeline_redshift"
 EXPORT_DAG = "medicare_dashboard_export"
 LOG_DIR = ROOT / "logs" / "aws-runs"
+README = ROOT / "README.md"
+README_LINE = re.compile(r"^Pipeline last run: .*$", re.MULTILINE)
 CMS_API_URL = "https://data.cms.gov/data-api/v1/dataset/d7fabe1e-d19b-4333-9eff-e80e0643f2fd/data"
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
@@ -637,6 +642,29 @@ def sync_raw() -> list[str]:
     return added
 
 
+def update_readme(month: str, completed: str | None = None) -> None:
+    """Rewrite the README's "Pipeline last run" line, e.g.
+    'Pipeline last run: December 14, 2026 (data through August 2026)'."""
+    done = datetime.strptime(completed, "%Y-%m-%d") if completed else datetime.now()
+    data = datetime.strptime(check_month(month), "%Y-%m")
+    line = f"Pipeline last run: {done:%B} {done.day}, {done.year} (data through {data:%B %Y})"
+    text = README.read_text()
+    if len(README_LINE.findall(text)) != 1:
+        raise SystemExit("README.md needs exactly one line starting with 'Pipeline last run:'")
+    README.write_text(README_LINE.sub(line, text))
+    log(f"README: {line}")
+
+
+def record_success(month: str) -> None:
+    """Update the README and, on GitHub Actions, tell later steps the run succeeded."""
+    completed = datetime.now().strftime("%Y-%m-%d")
+    update_readme(month, completed)
+    output = os.environ.get("GITHUB_OUTPUT")
+    if output:
+        with open(output, "a") as fh:
+            fh.write(f"month={month}\ncompleted={completed}\n")
+
+
 def nothing_new() -> bool:
     """True when the dashboard already has CMS's latest month (scheduled runs stop here)."""
     cms, dash = cms_latest_month(), dashboard_latest_month(dashboard_bucket())
@@ -848,8 +876,9 @@ def down(force: bool = False) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["preflight", "up", "wait", "run", "fetch", "down", "verify",
-                                            "purge", "all", "sync-raw"])
+                                            "purge", "all", "sync-raw", "readme"])
     parser.add_argument("--month", help="release month YYYY-MM (default: latest published by CMS)")
+    parser.add_argument("--completed", help="readme: run completion date YYYY-MM-DD (default: today)")
     parser.add_argument("--force", action="store_true",
                         help="preflight/all: allow rerunning a month the dashboard already has")
     parser.add_argument("--if-new", action="store_true",
@@ -905,6 +934,8 @@ def dispatch(cmd: str, args: argparse.Namespace) -> None:
         down(args.destroy_even_if_fetch_fails)
     elif cmd == "sync-raw":
         sync_raw()
+    elif cmd == "readme":
+        update_readme(args.month or dashboard_latest_month(dashboard_bucket()), args.completed)
     elif cmd == "all":
         if args.if_new and not args.force and nothing_new():
             return
@@ -917,6 +948,8 @@ def dispatch(cmd: str, args: argparse.Namespace) -> None:
         finally:
             # No exceptions: whatever happened above, tear everything down.
             down(args.destroy_even_if_fetch_fails)
+        # Only reached when the run and the teardown both succeeded
+        record_success(month)
         log("ALL DONE: dashboard updated, raw data saved locally, AWS torn down and verified")
 
 

@@ -10,7 +10,8 @@ name: Monthly AWS run
 #   gh variable set AWS_DEPLOY_ROLE_ARN --body <role arn>
 #
 # The raw parquet of each run is kept as an artifact for 90 days; `make
-# sync-raw` adds it to data/raw/enrollment on your machine.
+# sync-raw` adds it to data/raw/enrollment on your machine. After a successful
+# run, the last step commits the README's "Pipeline last run" line to main.
 
 on:
   schedule:
@@ -33,7 +34,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: read
+  contents: write # the README commit after a successful run
   id-token: write # OIDC sign-in to AWS
 
 jobs:
@@ -80,6 +81,7 @@ jobs:
           EOF
 
       - name: Run
+        id: run
         run: |
           if [ "${{ inputs.command || 'all' }}" = down ]; then
             uv run python scripts/monthly.py down
@@ -111,3 +113,25 @@ jobs:
           path: logs/aws-runs/
           if-no-files-found: ignore
           retention-days: 90
+
+      # Only after a full run that succeeded and tore down cleanly (a weekly
+      # check that finds nothing new sets no outputs). Starts from the latest
+      # main so a push made during the run is kept. GITHUB_TOKEN pushes do not
+      # trigger other workflows.
+      - name: Commit the README's last-run line
+        if: success() && steps.run.outputs.completed != ''
+        env:
+          MONTH: ${{ steps.run.outputs.month }}
+          COMPLETED: ${{ steps.run.outputs.completed }}
+        run: |
+          git fetch --depth 1 origin main
+          git reset --hard FETCH_HEAD
+          uv run python scripts/monthly.py readme --month "$MONTH" --completed "$COMPLETED"
+          if git diff --quiet README.md; then
+            echo "README already up to date"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "docs: pipeline last run $COMPLETED (data through $MONTH)" README.md
+          git push origin HEAD:main

@@ -23,7 +23,7 @@ Live dashboard: [Medicare Enrollment Dashboard](https://medicare-analytics.strea
 
 Live documentation: [dbt docs](https://rdanielsstat.github.io/medicare-analytics/)
 
-Pipeline last run: December 13, 2026 (data through August 2026)
+Pipeline last run: December 14, 2026 (data through August 2026)
 
 ## Overview
 
@@ -496,6 +496,7 @@ The command runs these steps in order:
 4. **Run** — triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log, and the export DAG's log if the export failed
 5. **Fetch** — copies the new parquet into `data/raw/enrollment/YYYY-MM/`; files in that folder are only ever added, never overwritten or deleted
 6. **Down** — runs even if an earlier step failed or you press Ctrl-C: saves any raw data not yet copied, runs `tofu destroy`, removes anything in the dashboard bucket other than the CSV files and the OpenTofu state, then verifies that no EC2 instance, Elastic IP, volume, key pair, VPC, security group, Redshift workgroup, namespace or snapshot, IAM role (other than the GitHub Actions role), other project bucket, or resource tagged `Project=medicare-analytics` remains
+7. **README** — only when everything above succeeded: sets the "Pipeline last run" line at the top of this README to today's date and the month loaded. Commit it with your other changes.
 
 If the raw parquet cannot be saved locally, teardown stops before destroying the staging bucket and says so. Fix the problem and run `make aws-down` again, or `make aws-down DESTROY_ANYWAY=1` to destroy without saving.
 
@@ -529,6 +530,7 @@ While the stack is up, the Airflow UI is at the `airflow_ui_url` output (`tofu -
 - **No stored AWS keys.** The workflow signs in with GitHub's OIDC token and assumes the `medicare-analytics-github-actions` role from the persistent stack.
 - **Throwaway credentials.** Each run generates random Redshift and Airflow passwords and a new SSH key, and opens port 8080 and SSH only to the runner's IP. All of it is destroyed with the stack.
 - **Raw data.** The runner has no copy of `data/raw/enrollment`, so the new parquet is saved as a workflow artifact for 90 days, with the run logs as a second artifact. `make sync-raw` (needs the `gh` CLI) adds any you do not have to your local master folder, never overwriting.
+- **README date.** After a run that succeeds and tears down cleanly, a last step commits the updated "Pipeline last run" line to `main` as `github-actions[bot]`, using the workflow's built-in token. Weekly checks that find nothing new leave the README alone. Pull before you push in a month the pipeline ran.
 - **One run at a time.** The workflow never overlaps with itself, and the S3 state lock and preflight stop a laptop run while a scheduled one is in progress.
 
 Setup, once: apply the persistent stack, then give GitHub the role's ARN.
@@ -570,6 +572,7 @@ Every `make aws-*` command writes its full output to `logs/aws-runs/<timestamp>-
 | Laptop closed or the run was interrupted | Run `make aws-down`. The EC2 instance also terminates itself after `max_instance_hours` (default 8). |
 | Dashboard errors after a push | Streamlit Cloud redeploys on push, but the CSV files only change on the next AWS run. If the code expects new columns, run `make aws-monthly FORCE=1`. |
 | Workflow fails at "configure-aws-credentials" | The `AWS_DEPLOY_ROLE_ARN` repository variable is missing, the run is not on `main`, or the account has no GitHub OIDC provider. See Automating the monthly run. |
+| Push rejected after a monthly run | The workflow committed the README date to `main`. Run `git pull --rebase`, then push. |
 | Workflow failed and you want its logs | Download the `run-logs-*` artifact from the run's page. It has the same log files a laptop run writes. |
 | Local: DAG missing in the UI | `docker compose -f docker-compose.yml -f docker-compose.local.yml exec airflow-scheduler airflow dags list-import-errors` |
 | Local: port 5432 or 8080 in use | Stop the other service. The Postgres port can also be changed with `POSTGRES_PORT` in `.env`. |
