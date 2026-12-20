@@ -23,7 +23,7 @@ Live dashboard: [Medicare Enrollment Dashboard](https://medicare-analytics.strea
 
 Live documentation: [dbt docs](https://rdanielsstat.github.io/medicare-analytics/)
 
-Pipeline last run: December 14, 2026 (data through August 2026)
+Pipeline last run: December 20, 2026 (data through August 2026)
 
 ## Overview
 
