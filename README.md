@@ -23,7 +23,7 @@ Live dashboard: [Medicare Enrollment Dashboard](https://medicare-analytics.strea
 
 Live documentation: [dbt docs](https://rdanielsstat.github.io/medicare-analytics/)
 
-Pipeline last run: December 20, 2026 (data through August 2026)
+Pipeline last run: December 19, 2026 (data through August 2026)
 
 ## Overview
 
@@ -496,7 +496,7 @@ The command runs these steps in order:
 4. **Run** — triggers the pipeline through the Airflow REST API and reports each task as it finishes; on failure it prints the failed task's log, and the export DAG's log if the export failed
 5. **Fetch** — copies the new parquet into `data/raw/enrollment/YYYY-MM/`; files in that folder are only ever added, never overwritten or deleted
 6. **Down** — runs even if an earlier step failed or you press Ctrl-C: saves any raw data not yet copied, runs `tofu destroy`, removes anything in the dashboard bucket other than the CSV files and the OpenTofu state, then verifies that no EC2 instance, Elastic IP, volume, key pair, VPC, security group, Redshift workgroup, namespace or snapshot, IAM role (other than the GitHub Actions role), other project bucket, or resource tagged `Project=medicare-analytics` remains
-7. **README** — only when everything above succeeded: sets the "Pipeline last run" line at the top of this README to today's date and the month loaded. Commit it with your other changes.
+7. **README** — only when everything above succeeded: sets the "Pipeline last run" line at the top of this README to today's date (Pacific time) and the month loaded. Commit it with your other changes.
 
 If the raw parquet cannot be saved locally, teardown stops before destroying the staging bucket and says so. Fix the problem and run `make aws-down` again, or `make aws-down DESTROY_ANYWAY=1` to destroy without saving.
 

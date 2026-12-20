@@ -44,6 +44,7 @@ import subprocess
 import sys
 import time
 from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 import boto3
@@ -86,6 +87,7 @@ PIPELINE_DAG = "medicare_enrollment_pipeline_redshift"
 EXPORT_DAG = "medicare_dashboard_export"
 LOG_DIR = ROOT / "logs" / "aws-runs"
 README = ROOT / "README.md"
+README_TZ = ZoneInfo("America/Los_Angeles")  # runners use UTC; the README date is Pacific
 README_LINE = re.compile(r"^Pipeline last run: .*$", re.MULTILINE)
 CMS_API_URL = "https://data.cms.gov/data-api/v1/dataset/d7fabe1e-d19b-4333-9eff-e80e0643f2fd/data"
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
@@ -645,7 +647,7 @@ def sync_raw() -> list[str]:
 def update_readme(month: str, completed: str | None = None) -> None:
     """Rewrite the README's "Pipeline last run" line, e.g.
     'Pipeline last run: December 14, 2026 (data through August 2026)'."""
-    done = datetime.strptime(completed, "%Y-%m-%d") if completed else datetime.now()
+    done = datetime.strptime(completed, "%Y-%m-%d") if completed else datetime.now(README_TZ)
     data = datetime.strptime(check_month(month), "%Y-%m")
     line = f"Pipeline last run: {done:%B} {done.day}, {done.year} (data through {data:%B %Y})"
     text = README.read_text()
@@ -657,7 +659,7 @@ def update_readme(month: str, completed: str | None = None) -> None:
 
 def record_success(month: str) -> None:
     """Update the README and, on GitHub Actions, tell later steps the run succeeded."""
-    completed = datetime.now().strftime("%Y-%m-%d")
+    completed = datetime.now(README_TZ).strftime("%Y-%m-%d")
     update_readme(month, completed)
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
